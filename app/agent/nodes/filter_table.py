@@ -12,6 +12,7 @@ from langgraph.runtime import Runtime
 
 from app.agent.context import DataAgentContext
 from app.agent.llm import llm
+from app.agent.nodes.recall_knowledge import format_terms
 from app.agent.state import DataAgentState, TableInfoState
 from app.core.log import logger
 from app.prompt.prompt_loader import load_prompt
@@ -31,7 +32,7 @@ async def filter_table(state: DataAgentState, runtime: Runtime[DataAgentContext]
         # table_infos 是嵌套结构，转成 YAML 后更适合放进提示词，也保留中文字段说明
         prompt = PromptTemplate(
             template=load_prompt("filter_table_info"),
-            input_variables=["query", "table_infos"],
+            input_variables=["query", "table_infos", "terms"],
         )
         # filter_table_info prompt 要求模型只输出 JSON 对象：表名 -> 字段名列表
         output_parser = JsonOutputParser()
@@ -41,6 +42,7 @@ async def filter_table(state: DataAgentState, runtime: Runtime[DataAgentContext]
         result = await chain.ainvoke(
             {
                 "query": query,
+                "terms": format_terms(state.get("term_infos", [])),
                 "table_infos": yaml.dump(
                     table_infos, allow_unicode=True, sort_keys=False
                 ),
@@ -48,14 +50,22 @@ async def filter_table(state: DataAgentState, runtime: Runtime[DataAgentContext]
         )
         # 模型只负责选择，程序根据选择结果从原始 TableInfoState 中裁剪，避免模型重写复杂结构出错
         filtered_table_infos: list[TableInfoState] = []
+        # 构造新的表结构而不是原地修改 state 里的对象，避免影响其他节点读到的数据
         for table_info in table_infos:
             if table_info["name"] in result:
-                table_info["columns"] = [
-                    column_info
-                    for column_info in table_info["columns"]
-                    if column_info["name"] in result[table_info["name"]]
-                ]
-                filtered_table_infos.append(table_info)
+                selected_columns = result[table_info["name"]]
+                filtered_table_infos.append(
+                    TableInfoState(
+                        name=table_info["name"],
+                        role=table_info["role"],
+                        description=table_info["description"],
+                        columns=[
+                            column_info
+                            for column_info in table_info["columns"]
+                            if column_info["name"] in selected_columns
+                        ],
+                    )
+                )
 
         logger.info(
             f"过滤后的表信息：{[filtered_table_info['name'] for filtered_table_info in filtered_table_infos]}"

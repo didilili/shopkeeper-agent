@@ -8,7 +8,7 @@ Repository 自身只关心“如何写入”，而“哪些写操作要放在同
 问数链路运行时也会从这里读取元数据，用来把召回到的 id 补齐成完整实体
 """
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.entities.column_info import ColumnInfo
@@ -16,6 +16,8 @@ from app.entities.column_metric import ColumnMetric
 from app.entities.metric_info import MetricInfo
 from app.entities.table_info import TableInfo
 from app.models.column_info import ColumnInfoMySQL
+from app.models.column_metric import ColumnMetricMySQL
+from app.models.metric_info import MetricInfoMySQL
 from app.models.table_info import TableInfoMySQL
 from app.repositories.mysql.meta.mappers.column_info_mapper import ColumnInfoMapper
 from app.repositories.mysql.meta.mappers.column_metric_mapper import ColumnMetricMapper
@@ -29,11 +31,10 @@ class MetaMySQLRepository:
     def __init__(self, session: AsyncSession):
         self.session = session
 
-    def save_table_infos(self, table_infos: list[TableInfo]):
-        """批量保存表元数据。输入仍然是业务实体，而不是 ORM 模型"""
-        self.session.add_all(
-            [TableInfoMapper.to_model(table_info) for table_info in table_infos]
-        )
+    async def save_table_infos(self, table_infos: list[TableInfo]):
+        """批量保存表元数据，已存在的表按主键覆盖更新，保证重复构建不会主键冲突"""
+        for table_info in table_infos:
+            await self.session.merge(TableInfoMapper.to_model(table_info))
 
     def save_column_infos(self, column_infos: list[ColumnInfo]):
         """批量保存字段元数据。实体到模型的转换统一通过 Mapper 完成"""
@@ -41,11 +42,10 @@ class MetaMySQLRepository:
             [ColumnInfoMapper.to_model(column_info) for column_info in column_infos]
         )
 
-    def save_metric_infos(self, metric_infos: list[MetricInfo]):
-        """批量保存指标元数据。指标本身和字段关联关系分开写入"""
-        self.session.add_all(
-            [MetricInfoMapper.to_model(metric_info) for metric_info in metric_infos]
-        )
+    async def save_metric_infos(self, metric_infos: list[MetricInfo]):
+        """批量保存指标元数据，已存在的指标按主键覆盖更新"""
+        for metric_info in metric_infos:
+            await self.session.merge(MetricInfoMapper.to_model(metric_info))
 
     def save_column_metrics(self, column_metrics: list[ColumnMetric]):
         """批量保存字段与指标的关联关系"""
@@ -55,6 +55,28 @@ class MetaMySQLRepository:
                 for column_metric in column_metrics
             ]
         )
+
+    async def delete_column_infos_by_table_ids(self, table_ids: list[str]):
+        """删除指定表下的全部字段元数据，重建这些表前调用，清掉配置里已移除的字段"""
+        await self.session.execute(
+            delete(ColumnInfoMySQL).where(ColumnInfoMySQL.table_id.in_(table_ids))
+        )
+
+    async def delete_column_metrics_by_metric_ids(self, metric_ids: list[str]):
+        """删除指定指标的全部字段依赖，重建这些指标前调用，清掉已变更的依赖关系"""
+        await self.session.execute(
+            delete(ColumnMetricMySQL).where(ColumnMetricMySQL.metric_id.in_(metric_ids))
+        )
+
+    async def delete_all(self):
+        """清空四张元数据表，用于全量重建"""
+        for model in (
+            ColumnMetricMySQL,
+            MetricInfoMySQL,
+            ColumnInfoMySQL,
+            TableInfoMySQL,
+        ):
+            await self.session.execute(delete(model))
 
     async def get_column_info_by_id(self, id: str) -> ColumnInfo | None:
         """按字段 id 查询字段元数据，供召回信息合并阶段补齐字段上下文"""
@@ -75,6 +97,19 @@ class MetaMySQLRepository:
             return TableInfoMapper.to_entity(table_info)
         else:
             return None
+
+    async def get_table_roles(self) -> dict[str, str]:
+        """查询全部表的角色（fact / dim），关联路径补全时用来区分事实表"""
+        result = await self.session.execute(
+            select(TableInfoMySQL.id, TableInfoMySQL.role)
+        )
+        return {table_id: role for table_id, role in result.all()}
+
+    async def get_foreign_key_columns(self) -> list[ColumnInfo]:
+        """查询全部填写了 ref 的外键字段，用来构建表之间的关联关系图"""
+        stmt = select(ColumnInfoMySQL).where(ColumnInfoMySQL.ref.is_not(None))
+        result = await self.session.scalars(stmt)
+        return [ColumnInfoMapper.to_entity(model) for model in result.all()]
 
     async def get_key_columns_by_table_id(self, table_id: str) -> list[ColumnInfo]:
         """查询指定表的主外键字段，避免 Join 关键字段被向量召回漏掉"""

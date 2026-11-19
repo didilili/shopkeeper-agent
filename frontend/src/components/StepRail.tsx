@@ -17,9 +17,10 @@ type FlowNode = {
 
 const nodes: FlowNode[] = [
   { step: "抽取关键词", x: 410, y: 20 },
-  { step: "召回字段信息", x: 150, y: 112 },
-  { step: "召回指标信息", x: 410, y: 112 },
-  { step: "召回字段取值", x: 670, y: 112 },
+  { step: "召回字段信息", x: 105, y: 112, w: 150 },
+  { step: "召回指标信息", x: 315, y: 112, w: 150 },
+  { step: "召回字段取值", x: 525, y: 112, w: 150 },
+  { step: "召回业务知识", x: 735, y: 112, w: 150 },
   { step: "合并召回信息", x: 410, y: 214 },
   { step: "过滤指标信息", x: 290, y: 318 },
   { step: "过滤表信息", x: 530, y: 318 },
@@ -31,12 +32,16 @@ const nodes: FlowNode[] = [
 ];
 
 const connectors = [
-  "M410 60 L410 84 L150 84 L150 106",
-  "M410 60 L410 106",
-  "M410 60 L410 84 L670 84 L670 106",
-  "M150 152 L150 178 L410 178 L410 208",
-  "M410 152 L410 208",
-  "M670 152 L670 178 L410 178 L410 208",
+  // 关键词抽取后并行进入四路召回
+  "M410 60 L410 84 L105 84 L105 106",
+  "M410 60 L410 84 L315 84 L315 106",
+  "M410 60 L410 84 L525 84 L525 106",
+  "M410 60 L410 84 L735 84 L735 106",
+  // 四路召回汇合到合并节点
+  "M105 152 L105 178 L410 178 L410 208",
+  "M315 152 L315 178 L410 178 L410 208",
+  "M525 152 L525 178 L410 178 L410 208",
+  "M735 152 L735 178 L410 178 L410 208",
   "M410 254 L410 282 L290 282 L290 312",
   "M410 254 L410 282 L530 282 L530 312",
   "M290 358 L290 386 L410 386 L410 416",
@@ -45,11 +50,13 @@ const connectors = [
   "M410 566 L410 624",
   "M410 670 L410 718",
   "M488 650 L586 650",
-  "M670 670 L670 696 L410 696 L410 718",
+  // 校正后的 SQL 回到校验节点重新检查
+  "M670 670 L670 696 L470 696 L470 676",
 ];
 
 const branchLabels = [
   { text: "有误", x: 530, y: 642 },
+  { text: "重新校验", x: 540, y: 714 },
   { text: "无误", x: 366, y: 704 },
 ];
 
@@ -58,10 +65,6 @@ function getStatusMap(steps: StepState[]) {
     map[item.step] = item;
     return map;
   }, {});
-}
-
-function statusFor(step: string, map: Record<string, StepState>): FlowStatus {
-  return map[step]?.status ?? "pending";
 }
 
 function NodeIcon({ status }: { status: FlowStatus }) {
@@ -80,13 +83,16 @@ function NodeIcon({ status }: { status: FlowStatus }) {
   return <Circle className="h-3.5 w-3.5" aria-hidden="true" />;
 }
 
-function FlowNodeCard({ node, status }: { node: FlowNode; status: FlowStatus }) {
+function FlowNodeCard({ node, state }: { node: FlowNode; state?: StepState }) {
   const width = node.w ?? 156;
+  const status: FlowStatus = state?.status ?? "pending";
+  const runs = state?.runs ?? 0;
 
   return (
     <div
       className="absolute -translate-x-1/2"
       style={{ left: node.x, top: node.y, width }}
+      title={state?.detail}
     >
       <div
         className={cn(
@@ -109,6 +115,11 @@ function FlowNodeCard({ node, status }: { node: FlowNode; status: FlowStatus }) 
           <NodeIcon status={status} />
         </span>
         <span className="min-w-0 flex-1 truncate">{node.step}</span>
+        {runs > 1 && (
+          <span className="shrink-0 text-xs font-medium text-ink/50" title={`执行了 ${runs} 次`}>
+            ×{runs}
+          </span>
+        )}
       </div>
     </div>
   );
@@ -170,11 +181,7 @@ export function StepRail({ steps = [] }: { steps?: StepState[] }) {
           </svg>
 
           {nodes.map((node) => (
-            <FlowNodeCard
-              key={node.step}
-              node={node}
-              status={statusFor(node.step, statusMap)}
-            />
+            <FlowNodeCard key={node.step} node={node} state={statusMap[node.step]} />
           ))}
         </div>
       </div>
