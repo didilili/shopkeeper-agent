@@ -188,6 +188,7 @@ extract_keywords ─┬─ recall_column    ─┐
 ## 开发约定
 
 - **每次改动都要同步更新 `CLAUDE.md` 和 `README.md`**：新增或改名的命令、配置项、目录、接口、已知问题，都在同一个提交里写进文档
+- README「系统架构」一节有三张 Mermaid 图（整体架构、离线构建与评测、问数流程）：新增或删除图节点、服务、存储、评测入口时同步修改；节点名与代码保持一致，子图里的节点要在子图块内首次出现，否则 Mermaid 会把它画在子图外面
 - 每个 `.py` 文件以中文模块 docstring 开头说明职责，函数有一句话 docstring，行内注释解释“为什么”。新代码保持这个风格
 - 节点统一写法：`async def node(state: DataAgentState, runtime: Runtime[DataAgentContext])`；开头发 `running`，成功发 `success`，`except` 里 `logger.error` + 发 `error` 后 `raise`；返回只包含本节点更新的 key 的 dict
 - 日志统一 `from app.core.log import logger`（loguru，自动带 request_id），不要用 `print` 或标准库 `logging`

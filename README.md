@@ -42,29 +42,116 @@ shopkeeper-agent 的做法是**先检索、再生成、最后校验执行**：
 
 ## 系统架构
 
-> 架构图和界面截图沿用自上游项目，已与当前实现不符，暂时移除；本项目开发完成后会按当前实现重新绘制。
+下面三张图都是 Mermaid，在 GitHub 上会直接渲染。界面截图还没有按当前实现重新拍。
+
+### 整体架构
+
+前端通过一个 SSE 接口提问；后端分为 api、services、agent、repositories 几层。agent 层有两张 LangGraph 图：外层的多轮会话图负责理解追问，内层的单轮问数图负责检索、生成和执行 SQL。
+
+```mermaid
+flowchart LR
+  subgraph FE["前端 · React 19 + Vite（frontend/）"]
+    UI["对话界面<br/>流程图 · 改写横幅 · 反问卡片 · 结果表"]
+  end
+
+  subgraph BE["后端 · FastAPI（main.py）"]
+    API["api：POST /api/query<br/>请求校验 · SSE 封装"]
+    QS["services：QueryService<br/>按 thread_id 驱动会话图"]
+    SG["agent：多轮会话图 session_graph<br/>改写 · 反问 · 基于结果回答<br/>InMemorySaver 保存会话"]
+    PG["agent：单轮问数图 graph<br/>召回 → 过滤 → 生成 → 校验 / 修正 → 执行"]
+    REPO["repositories + clients<br/>meta · dw · qdrant · es · embedding"]
+  end
+
+  subgraph INFRA["基础设施 · docker compose"]
+    META[("MySQL meta<br/>表 / 字段 / 指标元数据")]
+    DW[("MySQL dw<br/>教学数仓：4 张事实表 + 7 张维度表")]
+    QD[("Qdrant<br/>字段 · 指标 · 术语 · 示例向量")]
+    ES[("Elasticsearch + IK<br/>字段取值全文索引")]
+    TEI["TEI Embedding<br/>bge-large-zh-v1.5"]
+  end
+
+  LLM["大模型<br/>OpenAI 兼容接口<br/>默认 glm-5.3-flash"]
+
+  UI -- "query · thread_id · resume" --> API
+  API -- "SSE 事件流" --> UI
+  API --> QS --> SG
+  SG -- "run_pipeline" --> PG
+  SG -.-> LLM
+  PG -.-> LLM
+  PG --> REPO
+  REPO --> META
+  REPO --> DW
+  REPO --> QD
+  REPO --> ES
+  REPO --> TEI
+```
+
+### 离线构建与评测
+
+知识库由配置文件和数仓实查数据构建；评测直接调用问数图作答，在数仓上执行标准 SQL 和模型 SQL 并比较结果。
+
+```mermaid
+flowchart LR
+  subgraph DATA["数仓数据"]
+    GEN["dw_generator<br/>固定种子生成"] --> DW[("MySQL dw")]
+    GEN --> SNAP["dw_snapshot.sql.gz<br/>SQL 快照"]
+  end
+
+  subgraph BUILD["元数据知识库构建（build_meta_knowledge）"]
+    CFG["conf/meta_config.yaml<br/>表 · 字段 · 指标 · 术语"] --> SVC["MetaKnowledgeService<br/>先校验配置，再幂等写入"]
+    EX["conf/sql_examples.yaml<br/>已验证问答示例"] --> SVC
+  end
+
+  DW -- "实查字段类型、样例值、全部取值" --> SVC
+  SVC --> META[("MySQL meta")]
+  SVC -- "经 TEI 向量化" --> QD[("Qdrant")]
+  SVC --> ES[("Elasticsearch")]
+
+  subgraph EVAL["评测（evals/）"]
+    DS["traps.yaml：50 道口径陷阱题<br/>multiturn.yaml：22 段多轮对话"] --> RUN["runner / multiturn<br/>答题 · 判分 · 归因 · 基线比较"]
+    CACHE["LLM 录制缓存<br/>evals/.cache/ 下的 sqlite"] -.-> RUN
+    RUN --> REP["reports/ · results/ · baselines/"]
+  end
+
+  RUN -- "用单轮图 / 会话图作答<br/>执行标准 SQL 与模型 SQL" --> DW
+```
 
 ### 问数流程
 
-外层是多轮会话图，按会话 id 保存历史；每一轮先把追问改写成独立问题，再按意图分流：
+外层是多轮会话图，按会话 id 保存历史：每一轮先把追问改写成独立问题，再按意图分流。普通问题和追问进入单轮问数流水线，追问时参考上一轮的 SQL。修正次数用完后：语法错误直接返回错误，只剩语义提示时告警后照常执行。
 
-```
-contextualize（结合上文改写追问，首轮跳过）─┬─ 需要反问 ─ ask_clarification（暂停等用户回答，回答后重新改写）
-                                            ├─ 针对上一轮结果 ─ answer_from_result（直接回答；答不了再查库）
-                                            └─ 其他 ─ run_pipeline（单轮流水线，见下；追问时参考上一轮 SQL）
-  ─ remember（记录本轮问题、SQL、结果预览或回答）
-```
+```mermaid
+flowchart TD
+  IN(["用户本轮输入"]) --> C["contextualize<br/>结合上文改写成独立问题，判断意图<br/>（首轮默认跳过）"]
+  C -- "clarify" --> Q["ask_clarification<br/>interrupt 暂停，等用户回答"]
+  Q -- "resume：用户的补充" --> C
+  C -- "result_qa 且有上一轮结果" --> A["answer_from_result<br/>直接基于上一轮结果回答"]
 
-单轮问数流水线：
+  subgraph P["run_pipeline：单轮问数图"]
+    K["extract_keywords"] --> RC["recall_column"]
+    K --> RV["recall_value"]
+    K --> RM["recall_metric"]
+    K --> RK["recall_knowledge"]
+    RC --> MG["merge_retrieved_info<br/>补齐依赖字段、中间表、主外键"]
+    RV --> MG
+    RM --> MG
+    RK --> MG
+    MG --> FT["filter_table"]
+    MG --> FM["filter_metric"]
+    FT --> X["add_extra_context"]
+    FM --> X
+    X --> G["generate_sql<br/>追问时参考上一轮 SQL"]
+    G --> V{"validate_sql<br/>只读 · EXPLAIN · 语义检查"}
+    V -- "有误" --> CS["correct_sql"]
+    CS --> V
+    V -- "通过" --> R["run_sql"]
+  end
 
-```
-extract_keywords ─┬─ recall_column    ─┐
-                  ├─ recall_value     ─┤
-                  ├─ recall_metric    ─┼─ merge_retrieved_info ─┬─ filter_table  ─┐
-                  └─ recall_knowledge ─┘                        └─ filter_metric ─┴─ add_extra_context
-  ─ generate_sql ─ validate_sql ─┬─(通过)─ run_sql ─ 结束
-                    ▲            └─(有误)─ correct_sql ─┐
-                    └───────────────────────────────────┘   修正次数用完：语法错误则返回错误，仅剩语义提示则告警后执行
+  C -- "new / followup" --> K
+  A -- "答不了" --> K
+  A -- "答出" --> M["remember<br/>追加本轮记录"]
+  R --> M
+  M --> OUT(["SSE：result / answer / clarify / error"])
 ```
 
 | 节点 | 作用 |
@@ -116,7 +203,7 @@ shopkeeper-agent/
 ├── docker/               # Docker Compose、MySQL 初始化 SQL、ES IK 插件、数仓 SQL 快照
 ├── docs/                 # 设计文档
 ├── evals/                # 评测集、判分、评测 runner
-├── notebooks/            # 数仓探查 notebook
+├── notebooks/            # 数仓探查、评测教程、评测代码精读 notebook
 ├── frontend/             # React 前端
 ├── prompts/              # 各节点的 Prompt 模板
 ├── tests/                # 单元测试
