@@ -408,7 +408,7 @@ cd frontend && pnpm lint    # 前端类型检查
 ## 当前限制与规划
 
 - **多轮会话没有持久化**：追问改写、基于结果回答、反问澄清都已支持，但会话保存在进程内存里，服务重启即丢失，也没有会话列表和历史加载；首轮问题默认不会反问。
-- **评测**：已有 glm-5.3-flash 的基线（单轮 91%，原问法 96%、换问法 86%；多轮自由对话的追问轮 96%、整段对话成功率 91%），结果和解读见 `notebooks/eval_tutorial.ipynb`；还没有接入 CI。评测代码本身有几处已知缺陷（基线门禁对基线里已失败的必过题也判退化、模型 SQL 里的 `CURDATE()` 让判分依赖运行日期等），见 `notebooks/eval_code_walkthrough.ipynb` 第 11 节，尚未修复。
+- **评测**：已有 glm-5.3-flash 的基线（单轮 91%，原问法 96%、换问法 86%；多轮自由对话的追问轮 96%、整段对话成功率 91%），结果和解读见 `notebooks/eval_tutorial.ipynb`；还没有接入 CI。评测工具已修复精读发现的问题：基线门禁给出“退化 / 需人工确认 / 通过”三档结论，只把新增的必过题失败当退化、只在共同作答上比较准确率；执行 SQL 时固定为题目的“今天”，分数不再随跑评测的日期变化（详见 `notebooks/eval_code_walkthrough.ipynb` 第 11 节）。
 - **生产化能力**：权限控制、多租户、查询缓存、限流、监控告警等暂未涉及。
 
 开源项目借鉴评估、多轮问数（基于 LangGraph checkpointer）方案和后续路线见 [docs/design/borrowing-and-roadmap.md](docs/design/borrowing-and-roadmap.md)。

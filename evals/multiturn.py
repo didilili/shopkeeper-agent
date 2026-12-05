@@ -227,7 +227,7 @@ async def evaluate_dialog(
             result.passed = bool(contains) and all(c in result.answer for c in contains)
         elif result.sql:
             try:
-                pred_rows = await execute(result.sql)
+                pred_rows = await execute(result.sql, today)
                 executable = True
                 result.passed = results_equal(
                     pred_rows, gold_rows, bool(turn.get("order_matters"))

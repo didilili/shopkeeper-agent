@@ -3,9 +3,11 @@
 
 判断模型生成的 SQL 与标准 SQL 的执行结果是否“业务上相同”，规则参照 Spider 2.0 的宽松口径：
 1. 忽略列名和列顺序：标准答案的每一列都要在预测结果里找到一列内容相同的列，预测结果允许多出列
-2. 行：order_matters 为 False 时按多重集合比较，为 True 时按顺序比较
+2. 行：order_matters 为 False 时按多重集合比较（二分图匹配：只要存在一种一一对应就算相等，
+   与行顺序无关），为 True 时按顺序比较
 3. 数值有容差：相对误差 1e-9 以内视为相等（只用来吸收浮点误差；金额可达数百万，更宽的容差会放过几元甚至几百元的差异）；预测值做了四舍五入（保留 1~4 位小数，
-   或金额较大时取整）也视为相等；同一列允许整体是标准答案的 100 倍（比率 vs 百分数）
+   或金额较大时取整）也视为相等；比率列（标准值都在 [-1, 1] 内且不全是整数）允许整体是标准答案的
+   100 倍（比率 vs 百分数），计数、金额等其他列不允许
 4. 日期统一转成 ISO 字符串，Decimal 和整数统一转成 float，字符串去掉首尾空白
 5. 时间标签换算：一列预测值整体是“年月”标签（'2025-01'、202501、'2025年1月'）且只涉及一个年份时，
    可以按月份数字与标准列比较；日期 '2025-12-25' 与日期键 20251225 互相认可。
@@ -22,6 +24,8 @@ from typing import Any
 REL_TOL = 1e-9
 # 比率列允许用百分数表示
 SCALES = (1, 100)
+# 多重集合比较时，超过这个行数只用贪心匹配（精确的二分图匹配是 O(n³)，大结果集太慢）
+MAX_EXACT_MATCH_ROWS = 500
 
 
 def normalize(value: Any) -> Any:
@@ -123,6 +127,45 @@ def values_equal(pred: Any, gold: Any, scale: int = 1) -> bool:
     return pred == gold
 
 
+def _multiset_match(preds: list, golds: list, equal) -> bool:
+    """
+    多重集合比较：能否把 preds 与 golds 一一对应，使每一对都满足 equal(pred, gold)
+
+    带容差和四舍五入的“相等”不满足传递性，贪心地把第一个相等的预测值分给标准值，可能占掉
+    另一个标准值唯一能配上的预测值，判定结果就会随行顺序变化。这里先试贪心（多数情况一次成功），
+    失败后再用增广路径求二分图最大匹配
+    """
+    if len(preds) != len(golds):
+        return False
+    remaining = list(range(len(preds)))
+    for g in golds:
+        hit = next((i for i in remaining if equal(preds[i], g)), None)
+        if hit is None:
+            break
+        remaining.remove(hit)
+    else:
+        return True
+    if len(golds) > MAX_EXACT_MATCH_ROWS:
+        return False
+
+    # 每个标准值能配上的预测值下标
+    adjacency = [[i for i, p in enumerate(preds) if equal(p, g)] for g in golds]
+    if any(not options for options in adjacency):
+        return False
+    owner = [-1] * len(preds)  # 每个预测值当前配给了哪个标准值
+
+    def augment(g: int, seen: list[bool]) -> bool:
+        for i in adjacency[g]:
+            if not seen[i]:
+                seen[i] = True
+                if owner[i] == -1 or augment(owner[i], seen):
+                    owner[i] = g
+                    return True
+        return False
+
+    return all(augment(g, [False] * len(preds)) for g in range(len(golds)))
+
+
 def _column_matches(
     pred_col: list, gold_col: list, scale: int, order_matters: bool
 ) -> bool:
@@ -131,15 +174,7 @@ def _column_matches(
         return False
     if order_matters:
         return all(values_equal(p, g, scale) for p, g in zip(pred_col, gold_col))
-    remaining = list(pred_col)
-    for g in gold_col:
-        for i, p in enumerate(remaining):
-            if values_equal(p, g, scale):
-                remaining.pop(i)
-                break
-        else:
-            return False
-    return True
+    return _multiset_match(pred_col, gold_col, lambda p, g: values_equal(p, g, scale))
 
 
 def _rows_match(
@@ -149,20 +184,28 @@ def _rows_match(
     order_matters: bool,
 ) -> bool:
     """按已确定的列对应关系逐行比较"""
+
+    def row_equal(pr: tuple, gr: tuple) -> bool:
+        return all(values_equal(p, g, s) for p, g, s in zip(pr, gr, scales))
+
     if order_matters:
-        return all(
-            all(values_equal(p, g, s) for p, g, s in zip(pr, gr, scales))
-            for pr, gr in zip(pred_rows, gold_rows)
-        )
-    remaining = list(pred_rows)
-    for gr in gold_rows:
-        for i, pr in enumerate(remaining):
-            if all(values_equal(p, g, s) for p, g, s in zip(pr, gr, scales)):
-                remaining.pop(i)
-                break
-        else:
-            return False
-    return True
+        return all(row_equal(pr, gr) for pr, gr in zip(pred_rows, gold_rows))
+    return _multiset_match(pred_rows, gold_rows, row_equal)
+
+
+def _scales_for(gold_col: list) -> tuple[int, ...]:
+    """
+    标准列允许的倍数：只有像比率的列（值都在 [-1, 1] 内且不全是整数）才允许预测值是它的 100 倍
+
+    否则计数、金额整体放大 100 倍（比如把“分”当成“元”）也会被判对
+    """
+    values = [v for v in gold_col if v is not None]
+    ratio_like = (
+        bool(values)
+        and all(isinstance(v, float) and abs(v) <= 1 for v in values)
+        and not all(v.is_integer() for v in values)
+    )
+    return SCALES if ratio_like else (1,)
 
 
 def results_equal(
@@ -193,7 +236,7 @@ def results_equal(
         options = [
             (key, s)
             for key in pred_data
-            for s in SCALES
+            for s in _scales_for(gold_data[gc])
             if _column_matches(pred_data[key], gold_data[gc], s, order_matters)
         ]
         if not options:

@@ -150,12 +150,34 @@ def available_items(outputs: dict[str, dict]) -> tuple[dict, dict]:
     return recalled, filtered
 
 
-async def execute(sql: str) -> list[dict]:
-    """在数仓上执行一条只读 SQL"""
+def pinned_now(today: str) -> str:
+    """评测时数据库的“当前时间”：题目“今天”的最后一秒，与标准 SQL 按整天筛选的口径一致"""
+    return f"{today} 23:59:59"
+
+
+async def execute(sql: str, today: str | None = None) -> list[dict]:
+    """
+    在数仓上执行一条只读 SQL
+
+    传入 today 时，先把本会话的时间戳固定为那一天（SET TIMESTAMP），
+    让模型 SQL 里的 CURDATE() / NOW() 等函数按题目的“今天”计算，
+    否则分数会随跑评测的日期变化，同一份缓存在不同日期回放也会得到不同结果。
+    SYSDATE() 不受 SET TIMESTAMP 影响，仍是真实时间
+    """
     ensure_readonly(sql)
     async with dw_mysql_client_manager.session_factory() as session:
-        result = await session.execute(text(sql))
-        return [dict(row) for row in result.mappings().fetchall()]
+        if today:
+            await session.execute(
+                text("SET TIMESTAMP = UNIX_TIMESTAMP(:ts)"), {"ts": pinned_now(today)}
+            )
+        try:
+            result = await session.execute(text(sql))
+            return [dict(row) for row in result.mappings().fetchall()]
+        finally:
+            if today:
+                # 连接会回到连接池，必须恢复，否则固定的时间会带到下一次查询
+                await session.rollback()
+                await session.execute(text("SET TIMESTAMP = DEFAULT"))
 
 
 async def evaluate_case(
@@ -171,12 +193,13 @@ async def evaluate_case(
         question=question,
         variant=variant,
     )
+    today = item.get("today") or app_config.agent.today
     if item["id"] not in gold_cache:
-        gold_cache[item["id"]] = await execute(turn["gold_sql"])
+        gold_cache[item["id"]] = await execute(turn["gold_sql"], today)
     gold_rows = gold_cache[item["id"]]
 
     if predictor == "agent":
-        answer = await run_agent(question, item.get("today") or app_config.agent.today)
+        answer = await run_agent(question, today)
         result.sql, result.error = answer["sql"], answer["error"]
         result.llm_calls, result.tokens = answer["llm_calls"], answer["tokens"]
         result.seconds = round(answer["seconds"], 2)
@@ -197,7 +220,7 @@ async def evaluate_case(
     executable = False
     if result.sql:
         try:
-            pred_rows = await execute(result.sql)
+            pred_rows = await execute(result.sql, today)
             executable = True
             result.passed = results_equal(
                 pred_rows, gold_rows, bool(turn.get("order_matters"))
@@ -304,9 +327,14 @@ async def run(args) -> int:
         for item in items:
             if multiturn:
                 for t, turn in enumerate(item["turns"]):
-                    gold_cache[(item["id"], t)] = await execute(turn["gold_sql"])
+                    gold_cache[(item["id"], t)] = await execute(
+                        turn["gold_sql"], item.get("today") or app_config.agent.today
+                    )
             else:
-                gold_cache[item["id"]] = await execute(item["turns"][0]["gold_sql"])
+                gold_cache[item["id"]] = await execute(
+                    item["turns"][0]["gold_sql"],
+                    item.get("today") or app_config.agent.today,
+                )
         results = [
             r for rs in await asyncio.gather(*(worker(*t) for t in tasks)) for r in rs
         ]
@@ -362,6 +390,9 @@ async def run(args) -> int:
 
     print("\n" + report)
     print(f"报告目录：{out_dir}")
+    if regression:
+        print(f"与基线比较：{regression.verdict}")
+    # 只有“退化”以非 0 退出；“需人工确认”不阻断，但会在报告里列出由对变错的作答
     return 1 if regression and regression.regressed else 0
 
 

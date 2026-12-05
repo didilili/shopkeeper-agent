@@ -223,10 +223,10 @@ extract_keywords ─┬─ recall_column    ─┐
 
 - `evals/datasets/traps.yaml`：10 类业务口径陷阱 × 5 题（下单与支付口径、订单头/明细扇出、退款扣减、日期角色、地区角色、雪花关联、去重计数、活动归因、相对时间、漏斗分母），“今天”统一是 2025-12-31。每题有标准 SQL `gold_sql`、典型错误写法 `trap_sql` 及其说明、用于归因的 `expect`（表 / 指标 / 取值）
 - 题目口径以 `meta_config.yaml` 的指标定义为准：“销售额”= 支付金额（`pay_time IS NOT NULL`，按 `pay_date_id` 筛时间）；按商品/类目/品牌/活动拆分金额用明细 `pay_amount`；退款只认“退款成功”
-- `evals/compare.py`：结果等价判定（忽略列名和列顺序、允许多出列、数值相对误差 1e-9、接受预测值四舍五入到 1~4 位小数、比率列允许 ×100、只有 `order_matters` 才比较行顺序；时间标签换算：整列是同一年的“年月”标签（`'2025-01'`、`202501`、`'2025年1月'`）时可按月份数字与标准列比较，日期 `'2025-12-25'` 与日期键 `20251225` 互认），`tests/test_compare.py` 覆盖每条规则。放宽判分规则后必须重跑 `check_dataset` 和 `--predictor trap`，确认没有把错误写法判对
+- `evals/compare.py`：结果等价判定（忽略列名和列顺序、允许多出列、数值相对误差 1e-9、接受预测值四舍五入到 1~4 位小数、比率列（标准值都在 [-1, 1] 内且不全是整数）允许 ×100、只有 `order_matters` 才比较行顺序，否则按二分图匹配比较多重集合，判定与行顺序无关；时间标签换算：整列是同一年的“年月”标签（`'2025-01'`、`202501`、`'2025年1月'`）时可按月份数字与标准列比较，日期 `'2025-12-25'` 与日期键 `20251225` 互认），`tests/test_compare.py` 覆盖每条规则。放宽判分规则后必须重跑 `check_dataset` 和 `--predictor trap`，确认没有把错误写法判对
 - `evals/dataset.py`：不连库的静态检查（pytest 会跑）；`evals/check_dataset.py`：连数仓执行标准 SQL 和错误写法
 - 评测题依赖生成数据：**改了 `dw_generator.py` 或数据规模后必须重跑 `check_dataset`**，个别题的区分度可能因此消失（例如 `date_role_01` 只差 1 单）
-- `evals/runner.py`：答题打分。`--predictor agent` 用问数图答题，并通过 `graph.astream(stream_mode=["updates", "custom"])` 捕获每个节点的输出做归因（召回遗漏 → 过滤误删 → SQL 不可执行 → 结果不符，`evals/scoring.py`）；`gold` / `trap` 用标准 SQL / 错误写法作答，应分别为 100% / 0%，用来自检打分逻辑。支持 `--paraphrases`、`--no-examples`、`--no-semantic-check`、`--llm-cache`（`evals/llm_cache.py`，sqlite 录制回放，录制好的 `evals/.cache/glm-5.3-flash.sqlite` 随仓库提交，可直接回放，其余缓存文件仍忽略）、`--baseline` / `--save-baseline`（退化时退出码 1）。报告在 `evals/reports/`（已 gitignore）
+- `evals/runner.py`：答题打分。`--predictor agent` 用问数图答题，并通过 `graph.astream(stream_mode=["updates", "custom"])` 捕获每个节点的输出做归因（召回遗漏 → 过滤误删 → SQL 不可执行 → 结果不符，`evals/scoring.py`）；`gold` / `trap` 用标准 SQL / 错误写法作答，应分别为 100% / 0%，用来自检打分逻辑。支持 `--paraphrases`、`--no-examples`、`--no-semantic-check`、`--llm-cache`（`evals/llm_cache.py`，sqlite 录制回放，录制好的 `evals/.cache/glm-5.3-flash.sqlite` 随仓库提交，可直接回放，其余缓存文件仍忽略）、`--baseline` / `--save-baseline`。与基线比较（`compare_with_baseline`）给出三档结论：**退化**（出现基线里没有的必过题失败、在两次评测共同的作答上准确率下降超过 `--max-accuracy-drop`、没有共同作答、平均调用次数上升超过 30%，退出码 1）、**需人工确认**（没退化但有作答由对变错，退出码 0）、**通过**；基线里就失败的必过题只提醒不算退化。执行标准 SQL 和模型 SQL 时用 `SET TIMESTAMP` 把会话时间固定为题目 `today` 的 23:59:59（`execute(sql, today)`，结束后恢复，避免连接池复用时泄漏），模型 SQL 里的 `CURDATE()` / `NOW()` 按题目的“今天”计算，分数不随跑评测的日期变化（`SYSDATE()` 不受影响）。报告在 `evals/reports/`（已 gitignore）
 - `evals/datasets/multiturn.yaml`：22 段对话（省略、追加条件、换维度 / 下钻、引用上一轮结果、纠正口径、新话题、需要反问），48 轮；第 2 轮起标注 `gold_intent` / `gold_standalone`。`result_qa` 轮另有 `gold_answer_contains`（直接回答时回答里必须出现的内容，`check_dataset` 会确认它们出现在标准结果里），Agent 退回查库时仍按 `gold_sql` 判分；`clarify` 轮另有 `clarify_reply`（扮演用户回答反问），`gold_standalone` / `gold_sql` 是澄清之后的问题和答案
 - `evals/multiturn.py`（`--multiturn teacher|free`）：用会话图逐轮作答，`subgraphs=True` 捕获单轮图节点输出做归因，意图判断错误归为“意图错误”（意图按第一次判断计，衡量该不该反问）。会话停在反问处时用 `clarify_reply` 恢复（不该问却问了时用默认回答“按你的理解直接查询”）。`teacher` 每轮新开会话、用标准答案（含标准 SQL 执行结果的预览，以及上一轮完整结果 `last_result`）填充历史；`free` 用同一个 thread_id。汇总 `summarize_dialogs`：意图准确率、追问轮准确率、整段对话成功率，`accuracy` / `per_case`（`id#轮次`）与单轮同名，可复用基线比较
 - 单轮 runner 仍直接调用单轮图（不经过会话图），单轮基线不受多轮改造影响；单轮模式会跳过多轮题
@@ -251,11 +251,9 @@ extract_keywords ─┬─ recall_column    ─┐
 - ES `min_score` 是 BM25 原始得分，2.0 是在教学数仓上实测标定的（正确命中最低约 3.8），数据量或取值分布变化后需要重新标定；共享词造成的噪声命中（“金卡会员”命中“普通会员”、“2025年”命中各活动名）得分也很高，阈值挡不住，只能靠过滤节点；Qdrant 余弦阈值 0.6 没有标定过（本地测试拿不到真实 bge 模型）
 - 提示词必须逐字节确定，评测才可复现、LLM 缓存才能回放：`extract_keywords` 和三个 `recall_*` 节点用 `dict.fromkeys` 保序去重（原来用 `set`，每次启动顺序都可能不同，换进程后缓存只能命中检索词扩展那 3 次调用）。新增节点时不要用 `set` 决定任何进入提示词的顺序
 
-**评测代码（精读发现，尚未修复，复现见 `eval_code_walkthrough.ipynb` 第 11 节）**
-- `compare_with_baseline` 把“本次有必过题失败”当作退化，基线里 `activity_01` 本来就失败，所以与当前基线比较时永远判退化（退出码 1）；它还直接比较两次评测的整体准确率，不检查题集是否一致（只跑原问法时与含换问法的基线比较有约 5 个点的虚假余量）
-- 评测重新执行模型 SQL 时没有固定“当前日期”：SQL 里的 `CURDATE()` / `NOW()` 按跑评测当天计算，同一份缓存在不同日期回放可能得到不同分数（`relative_time_02` / `_04` 换问法把日期固定为 2025-12-31 后是对的）
-- `compare.py`：×100 倍数规则对所有列生效（计数、金额也算）；多重集合比较用贪心匹配，带容差时判定结果可能随行顺序变化
-- 多轮：直接回答只做子串匹配；free 模式下前一轮失败后改为查库，意图会被记为错误
+**评测代码（精读发现，复现见 `eval_code_walkthrough.ipynb` 第 11 节）**
+- 已修复：基线门禁只把新增的必过题失败当退化、准确率只在共同作答上比较；评测执行 SQL 时固定当前日期；×100 规则只对比率列生效；多重集合比较改为二分图匹配。用新逻辑重判已提交的 7 组结果（334 次作答），只有 `relative_time_02` / `_04` 换问法两次 `CURDATE()` 作答由错变对，其余判定不变
+- 未修复（多轮）：直接回答只做子串匹配；free 模式下前一轮失败后改为查库，意图会被记为错误
 
 **其他**
 - `filter_table` / `filter_metric` / `recall_*` 用 `JsonOutputParser`，模型输出格式不对会直接抛异常中断整条流程，没有重试或降级

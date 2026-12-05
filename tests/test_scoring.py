@@ -91,12 +91,15 @@ def test_compare_with_baseline():
     base = summarize([_result("a", True), _result("b", True), _result("c", False)])
     same = compare_with_baseline(base, base)
     assert not same.regressed
+    assert same.verdict == "通过" and same.compared == 3
     worse = summarize([_result("a", True), _result("b", False), _result("c", True)])
     report = compare_with_baseline(worse, base, max_accuracy_drop=0.5)
     assert not report.regressed  # 准确率持平
     assert report.newly_failed == ["b#question"] and report.newly_passed == [
         "c#question"
     ]
+    # 一题变对、一题变错：不阻断，但要人看一眼
+    assert report.needs_review and report.verdict == "需人工确认"
     dropped = summarize([_result("a", False), _result("b", False), _result("c", False)])
     assert compare_with_baseline(dropped, base).regressed
     costly = summarize(
@@ -111,6 +114,69 @@ def test_compare_with_baseline():
         [_result("a", False, must_pass=True), _result("b", True), _result("c", True)]
     )
     assert compare_with_baseline(must, base).regressed
+
+
+def _variant(case_id, variant, passed, must_pass=False):
+    r = _result(case_id, passed, must_pass=must_pass)
+    r.variant = variant
+    return r
+
+
+def test_baseline_with_known_must_pass_failure():
+    # 基线里必过题 a 就没过：和自己比不应判退化，否则门禁永远报警
+    base = summarize(
+        [_result("a", False, must_pass=True), _result("b", True), _result("c", True)]
+    )
+    same = compare_with_baseline(base, base)
+    assert not same.regressed and same.verdict == "通过"
+    assert same.known_must_pass_failed == ["a"]
+
+    # a 修好了、普通题 c 坏了：准确率持平，不算退化，但需人工确认
+    swap = summarize(
+        [_result("a", True, must_pass=True), _result("b", True), _result("c", False)]
+    )
+    report = compare_with_baseline(swap, base, max_accuracy_drop=0.5)
+    assert not report.regressed and report.needs_review
+    assert report.fixed_must_pass == ["a"]
+
+    # a 修好了、另一道必过题 b 坏了：新增必过题失败，不能用修好的题抵消
+    trade = summarize(
+        [
+            _result("a", True, must_pass=True),
+            _result("b", False, must_pass=True),
+            _result("c", True),
+        ]
+    )
+    report = compare_with_baseline(trade, base, max_accuracy_drop=0.5)
+    assert report.regressed and report.new_must_pass_failed == ["b"]
+
+
+def test_baseline_compares_common_cases_only():
+    # 基线含换问法（换问法更难），本次只答原问法：准确率只在共同的作答上比较
+    base = summarize(
+        [_variant(c, "question", True) for c in "abcd"]
+        + [_variant(c, "paraphrase_1", c in "ab") for c in "abcd"]
+    )  # 整体 75%，原问法 100%
+    current = summarize(
+        [_variant("a", "question", False)]
+        + [_variant(c, "question", True) for c in "bcd"]
+    )  # 原问法 75%：直接和整体 75% 比看不出变化
+    report = compare_with_baseline(current, base)
+    assert report.regressed and report.compared == 4
+    assert (report.baseline_accuracy, report.current_accuracy) == (1.0, 0.75)
+
+    # 没有共同的作答时无法比较，按退化处理并说明原因
+    other = summarize([_variant("x", "question", True)])
+    report = compare_with_baseline(other, base)
+    assert report.regressed and report.compared == 0
+    assert "没有共同的作答" in report.reasons[0]
+    md = render_markdown(
+        current,
+        [],
+        {"run_id": "x", "predictor": "agent", "dataset": "d"},
+        compare_with_baseline(current, base),
+    )
+    assert "比较范围：全部 4 次作答" in md
 
 
 def test_llm_cache_roundtrip(tmp_path):
