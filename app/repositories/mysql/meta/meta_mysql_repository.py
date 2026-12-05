@@ -124,3 +124,18 @@ class MetaMySQLRepository:
         )
         result = await self.session.scalars(stmt)
         return [ColumnInfoMapper.to_entity(model) for model in result.all()]
+
+    async def get_column_infos_by_table_id(self, table_id: str) -> list[ColumnInfo]:
+        """查询一张表的全部字段（按字段 id 排序，保证每次顺序一致），评测的干预实验用它构造理想上下文"""
+        stmt = (
+            select(ColumnInfoMySQL)
+            .where(ColumnInfoMySQL.table_id == table_id)
+            .order_by(ColumnInfoMySQL.id)
+        )
+        result = await self.session.scalars(stmt)
+        return [ColumnInfoMapper.to_entity(model) for model in result.all()]
+
+    async def get_metric_info_by_id(self, id: str) -> MetricInfo | None:
+        """按指标 id（即指标名）查询指标元数据"""
+        model: MetricInfoMySQL | None = await self.session.get(MetricInfoMySQL, id)
+        return MetricInfoMapper.to_entity(model) if model else None

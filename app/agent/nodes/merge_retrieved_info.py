@@ -24,6 +24,42 @@ from app.entities.table_info import TableInfo
 from app.entities.value_info import ValueInfo
 
 
+def to_table_state(
+    table_info: TableInfo, column_infos: list[ColumnInfo]
+) -> TableInfoState:
+    """把表和字段实体转成提示词里的表结构（评测的干预实验也用它构造理想上下文）"""
+    columns: list[ColumnInfoState] = []
+    for column_info in column_infos:
+        column_state = ColumnInfoState(
+            name=column_info.name,
+            type=column_info.type,
+            role=column_info.role,
+            examples=column_info.examples,
+            description=column_info.description,
+            alias=column_info.alias,
+        )
+        # 只有外键才带 ref，避免给每个字段都加一行 ref: null 干扰模型
+        if column_info.ref:
+            column_state["ref"] = column_info.ref
+        columns.append(column_state)
+    return TableInfoState(
+        name=table_info.name,
+        role=table_info.role,
+        description=table_info.description,
+        columns=columns,
+    )
+
+
+def to_metric_state(metric_info: MetricInfo) -> MetricInfoState:
+    """把指标实体转成提示词里的指标结构"""
+    return MetricInfoState(
+        name=metric_info.name,
+        description=metric_info.description,
+        relevant_columns=metric_info.relevant_columns,
+        alias=metric_info.alias,
+    )
+
+
 async def merge_retrieved_info(
     state: DataAgentState, runtime: Runtime[DataAgentContext]
 ):
@@ -144,37 +180,12 @@ async def merge_retrieved_info(
             table_info: TableInfo = await meta_mysql_repository.get_table_info_by_id(
                 table_id
             )
-            columns: list[ColumnInfoState] = []
-            for column_info in column_infos:
-                column_state = ColumnInfoState(
-                    name=column_info.name,
-                    type=column_info.type,
-                    role=column_info.role,
-                    examples=column_info.examples,
-                    description=column_info.description,
-                    alias=column_info.alias,
-                )
-                # 只有外键才带 ref，避免给每个字段都加一行 ref: null 干扰模型
-                if column_info.ref:
-                    column_state["ref"] = column_info.ref
-                columns.append(column_state)
-            table_info_state = TableInfoState(
-                name=table_info.name,
-                role=table_info.role,
-                description=table_info.description,
-                columns=columns,
-            )
-            table_infos.append(table_info_state)
+            table_infos.append(to_table_state(table_info, column_infos))
 
         # 8. 生成指标上下文
         # 指标上下文保留名称 描述 别名和依赖字段，足够让模型理解业务口径。
         metric_infos: list[MetricInfoState] = [
-            MetricInfoState(
-                name=retrieved_metric_info.name,
-                description=retrieved_metric_info.description,
-                relevant_columns=retrieved_metric_info.relevant_columns,
-                alias=retrieved_metric_info.alias,
-            )
+            to_metric_state(retrieved_metric_info)
             for retrieved_metric_info in retrieved_metric_infos
         ]
 

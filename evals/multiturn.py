@@ -25,7 +25,7 @@ from app.conf.app_config import app_config
 from app.core.conversation import INTENT_NEW, rows_for_answer, summarize_result
 from app.services.query_service import QueryService
 from evals.compare import results_equal
-from evals.runner import UsageCallback, available_items, execute
+from evals.runner import UsageCallback, attribute, available_items, execute
 from evals.scoring import (
     MODE_TEACHER,
     STAGE_INTENT,
@@ -148,9 +148,13 @@ def gold_turn(turn: dict, index: int, rows: list[dict], today: str) -> Turn:
 
 
 async def evaluate_dialog(
-    item: dict, predictor: str, mode: str, gold_cache: dict
+    item: dict,
+    predictor: str,
+    mode: str,
+    gold_cache: dict,
+    diag_cache: dict | None = None,
 ) -> list[TurnResult]:
-    """按顺序回答一段对话的每一轮并打分"""
+    """按顺序回答一段对话的每一轮并打分；答错的轮次做变异匹配和结构差异（多轮暂不做干预实验）"""
     today = item.get("today") or app_config.agent.today
     thread_id = uuid.uuid4().hex
     results: list[TurnResult] = []
@@ -221,6 +225,7 @@ async def evaluate_dialog(
             result.sql = turn["trap_sql"]
 
         executable = False
+        pred_rows = None
         if result.answer and not result.sql:
             # 直接基于上一轮结果用文字回答：回答里要出现标注的关键内容
             contains = turn.get("gold_answer_contains") or []
@@ -249,6 +254,9 @@ async def evaluate_dialog(
                 filter_missing=result.filter_missing,
                 sql_executable=executable,
             )
+        )
+        await attribute(
+            result, item, turn, t, today, pred_rows, gold_rows, diag_cache or {}
         )
         results.append(result)
     return results

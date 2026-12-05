@@ -33,6 +33,8 @@ uv run pytest                                  # 单元测试（不依赖外部�
 uv run python -m evals.check_dataset           # 在数仓上校验评测题与 few-shot 示例：标准 SQL 有结果、错误写法结果不同、示例无泄漏（需 MySQL）
 uv run python -m evals.runner                  # 问数 Agent 答题打分（需全部服务和 LLM）；--predictor gold/trap 自检打分逻辑，见 evals/runner.py 文件头
 uv run python -m evals.runner --multiturn teacher   # 多轮评测（默认 evals/datasets/multiturn.yaml）；free 为整段自由对话
+uv run python -m evals.runner --diagnose       # 答错的单轮作答再做干预实验，推断错在召回、过滤、生成还是偶然（额外调用 LLM）
+uv run python -m evals.diagnose evals/results/glm-5.3-flash/evalfix   # 给已有评测结果补错误类型和结构差异（只连 MySQL，不调用 LLM）
 uv run python -m evals.check_dataset -d evals/datasets/multiturn.yaml --per-category 0   # 校验多轮评测题（每一轮都检查）
 
 # 单独调试
@@ -214,6 +216,7 @@ extract_keywords ─┬─ recall_column    ─┐
 - **数仓加表/字段/指标**：改 `docker/mysql/dw.sql` → 改 `app/scripts/dw_generator.py` 生成对应数据 → 改 `conf/meta_config.yaml`（外键加 `ref`）→ 跑 `generate_dw_data`（会按 dw.sql 重建表）→ 重跑知识库构建（删除了表或指标时加 `--reset`）→ `export_dw_sql` 重新导出快照（同步更新 `docker/snapshot/README.md` 的关系表）→ `uv run pytest`
 - **新增评测题**：加到 `evals/datasets/traps.yaml`（字段说明见文件头）→ 每题必须有 `gold_sql` 和一条典型错误写法 `trap_sql` → `uv run python -m evals.check_dataset` 确认错误写法的结果与标准答案不同、保留两位小数后仍可区分 → `uv run pytest`（每类题数在 `tests/test_eval_dataset.py` 里固定为 5，增加题数时同步修改）
 - **新增业务术语 / 问答示例**：改 `meta_config.yaml` 的 `terms` 或 `conf/sql_examples.yaml` → `uv run python -m evals.check_dataset`（示例能执行、不泄漏）→ 重跑知识库构建
+- **新增变异算子（失败归因）**：`evals/mutations.py` 的 `OPERATORS` 加一个原地改写语法树、返回是否改动的函数和中文错误类型 → `tests/test_mutations.py` 加用例（`test_every_gold_sql_mutates_cleanly` 会检查全部标准 SQL 的变异都能重新解析）→ `--predictor trap` 自检：每次失败都应归到具体错误类型
 - **新增语义检查规则**：`app/core/sql_lint.py` 加纯函数规则 → `tests/test_sql_lint.py` 必须保持“评测集全部标准 SQL 零误报”
 - **新增配置项**：`conf/app_config.yaml` + `app/conf/app_config.py` 的 dataclass 两处同时改
 - **Meta 库加表/加列**：`docker/mysql/meta.sql` + `app/models/` + `app/entities/` + mapper + `MetaMySQLRepository`。没有迁移工具，`meta.sql` 只在 MySQL 卷首次初始化时执行，已有数据卷需要 `docker compose -f docker/docker-compose.yaml down -v` 重建或手动 `ALTER TABLE`（例如 `ref_column` 列：`ALTER TABLE meta.column_info ADD COLUMN ref_column VARCHAR(128)`）
@@ -228,6 +231,10 @@ extract_keywords ─┬─ recall_column    ─┐
 - `evals/dataset.py`：不连库的静态检查（pytest 会跑；含标准 SQL 和错误写法不得使用 `CURDATE()` 等当前时间函数）；`evals/check_dataset.py`：连数仓执行标准 SQL 和错误写法
 - 评测题依赖生成数据：**改了 `dw_generator.py` 或数据规模后必须重跑 `check_dataset`**，个别题的区分度可能因此消失（例如 `date_role_01` 只差 1 单）
 - `evals/runner.py`：答题打分。`--predictor agent` 用问数图答题，并通过 `graph.astream(stream_mode=["updates", "custom"])` 捕获每个节点的输出做归因（召回遗漏 → 过滤误删 → SQL 不可执行 → 结果不符，`evals/scoring.py`）；`gold` / `trap` 用标准 SQL / 错误写法作答，应分别为 100% / 0%，用来自检打分逻辑。支持 `--paraphrases`、`--no-examples`、`--no-semantic-check`、`--llm-cache`（`evals/llm_cache.py`，sqlite 录制回放，录制好的 `evals/.cache/glm-5.3-flash.sqlite` 随仓库提交，可直接回放，其余缓存文件仍忽略）、`--baseline` / `--save-baseline`。与基线比较（`compare_with_baseline`）给出三档结论：**退化**（出现基线里没有的必过题失败、在两次评测共同的作答上准确率下降超过 `--max-accuracy-drop`、没有共同作答、平均调用次数上升超过 30%，退出码 1）、**需人工确认**（没退化但有作答由对变错，退出码 0）、**通过**；基线里就失败的必过题只提醒不算退化。执行标准 SQL 和模型 SQL 时用 `SET TIMESTAMP` 把会话时间固定为题目 `today` 的 23:59:59（`execute(sql, today)`，结束后恢复，避免连接池复用时泄漏），模型 SQL 里的 `CURDATE()` / `NOW()` 按题目的“今天”计算，分数不随跑评测的日期变化（`SYSDATE()` 不受影响）。报告在 `evals/reports/`（已 gitignore）
+- 失败归因分两个维度（`CaseResult.error_type` / `diff_facts` / `diagnosis` / `diagnosed_stage`，报告里的“按错误类型统计”“干预实验推断的出错环节”两节）：
+  - **错成什么样**（不调用 LLM，答错时自动做）：`evals/mutations.py` 在标准 SQL 的语法树上注入常见错误（漏了已支付过滤、按下单日期筛选、下单口径、退款不限状态、去重计数写成普通计数、订单头扇出、地区角色用错），执行后模型结果等于哪个变异就归为哪种错误，都不匹配时再看本题的 `trap_sql`；变异结果与标准答案相同（这份数据测不出）时跳过。仍不匹配时，`evals/sql_diff.py` 列出结构差异事实（已支付过滤、日期角色、表、分组、取值、求和字段、去重计数、窗口函数、当前时间函数），只作线索。变异结果按（题目, 轮次）缓存
+  - **错在哪一环**（`--diagnose`，只对答错的单轮作答，答题全部结束后串行做，每次失败多 3 次以上 LLM 调用）：`evals/diagnose.py` 从生成节点开始重新生成三次——对照（原上下文、临时关掉全局 LLM 缓存）、理想上下文（标准 SQL 用到的表的全部字段 + 题目标注的指标）、不过滤（合并节点的全部候选）；`infer_stage`：对照答对为“不稳定”，否则理想上下文答错为“生成”，理想上下文答对时不过滤也对为“过滤”、仍错为“召回”。局限：每组只采样一次；理想上下文来自标准 SQL，本身带有答案的信息（如没有商品表就不会按商品拆分），对有歧义的题会偏向判成“过滤 / 召回”
+  - 原来的 `stage`（召回遗漏 → 过滤误删 → SQL 不可执行 → 结果不符）保留，只作参考：它依赖 `expect` 标注，`expect` 标的是某一种写法需要的表，会误报
 - `evals/datasets/multiturn.yaml`：22 段对话（省略、追加条件、换维度 / 下钻、引用上一轮结果、纠正口径、新话题、需要反问），48 轮；第 2 轮起标注 `gold_intent` / `gold_standalone`。`result_qa` 轮另有 `gold_answer_contains`（直接回答时回答里必须出现的内容，`check_dataset` 会确认它们出现在标准结果里），Agent 退回查库时仍按 `gold_sql` 判分；`clarify` 轮另有 `clarify_reply`（扮演用户回答反问），`gold_standalone` / `gold_sql` 是澄清之后的问题和答案
 - `evals/multiturn.py`（`--multiturn teacher|free`）：用会话图逐轮作答，`subgraphs=True` 捕获单轮图节点输出做归因，意图判断错误归为“意图错误”（意图按第一次判断计，衡量该不该反问）。会话停在反问处时用 `clarify_reply` 恢复（不该问却问了时用默认回答“按你的理解直接查询”）。`teacher` 每轮新开会话、用标准答案（含标准 SQL 执行结果的预览，以及上一轮完整结果 `last_result`）填充历史；`free` 用同一个 thread_id。汇总 `summarize_dialogs`：意图准确率、追问轮准确率、整段对话成功率，`accuracy` / `per_case`（`id#轮次`）与单轮同名，可复用基线比较
 - 单轮 runner 仍直接调用单轮图（不经过会话图），单轮基线不受多轮改造影响；单轮模式会跳过多轮题
@@ -253,6 +260,7 @@ extract_keywords ─┬─ recall_column    ─┐
 - 提示词必须逐字节确定，评测才可复现、LLM 缓存才能回放：`extract_keywords` 和三个 `recall_*` 节点用 `dict.fromkeys` 保序去重（原来用 `set`，每次启动顺序都可能不同，换进程后缓存只能命中检索词扩展那 3 次调用）。新增节点时不要用 `set` 决定任何进入提示词的顺序
 
 **评测代码（精读发现，复现见 `eval_code_walkthrough.ipynb` 第 11 节）**
+- 已修复：失败归因从单一的 `stage` 改为“错误类型（变异匹配）+ 结构差异 + 干预实验”，在已提交结果上与人工分析一致（见上面“失败归因”）
 - 已修复：基线门禁只把新增的必过题失败当退化、准确率只在共同作答上比较；评测执行 SQL 时固定当前日期；×100 规则只对比率列生效；多重集合比较改为二分图匹配。用新逻辑重判已提交的 7 组结果（334 次作答），只有 `relative_time_02` / `_04` 换问法两次 `CURDATE()` 作答由错变对，其余判定不变
 - 未修复（多轮）：直接回答只做子串匹配；free 模式下前一轮失败后改为查库，意图会被记为错误
 

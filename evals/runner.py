@@ -13,9 +13,11 @@
     uv run python -m evals.runner --predictor trap         # 直接用错误写法作答，应为 0%
     uv run python -m evals.runner --multiturn teacher      # 多轮题，历史用标准答案填充（默认用 multiturn.yaml）
     uv run python -m evals.runner --multiturn free         # 多轮题，整段对话用模型自己的历史
+    uv run python -m evals.runner --diagnose               # 答错的题再做干预实验，推断错在召回、过滤还是生成
 
 打分方式参照 Databricks Genie 的 benchmark：执行模型 SQL 与标准 SQL，用 evals/compare.py 比较结果集
-归因参照 Uber QueryGPT：捕获问数图每个节点的输出，判断答错时是召回漏了、过滤删了，还是 SQL 写错了
+归因参照 Uber QueryGPT：捕获问数图每个节点的输出，判断答错时是召回漏了、过滤删了，还是 SQL 写错了；
+答错时还会做变异匹配（错成了哪种常见口径错误）和结构差异，--diagnose 时再做干预实验（evals/diagnose.py）
 多轮评测（evals/multiturn.py）额外统计意图准确率、追问轮准确率和整段对话成功率
 报告写到 evals/reports/<时间戳>/：results.jsonl 明细、summary.json 汇总、summary.md 可读报告
 """
@@ -45,12 +47,14 @@ from app.core.sql_safety import ensure_readonly
 from app.services.query_service import QueryService
 from evals.compare import results_equal
 from evals.dataset import DEFAULT_DATASET, MULTITURN_DATASET, ROOT, load_dataset
+from evals.diagnose import error_type, explain, intervene
 from evals.llm_cache import SQLiteLLMCache
 from evals.scoring import (
     STAGE_PASS,
     CaseResult,
     attribute_failure,
     compare_with_baseline,
+    infer_stage,
     missing_items,
     render_dialog_markdown,
     render_markdown,
@@ -180,10 +184,79 @@ async def execute(sql: str, today: str | None = None) -> list[dict]:
                 await session.execute(text("SET TIMESTAMP = DEFAULT"))
 
 
+async def diagnose_answer(
+    question: str, today: str, outputs: dict, turn: dict, gold_rows: list[dict]
+) -> dict | None:
+    """干预实验：新开一组会话，用理想上下文和不过滤的上下文分别重新生成一次"""
+    async with (
+        meta_mysql_client_manager.session_factory() as meta_session,
+        dw_mysql_client_manager.session_factory() as dw_session,
+    ):
+        context = QueryService.from_sessions(meta_session, dw_session).build_context()
+        return await intervene(
+            question, today, outputs, turn, gold_rows, context, execute
+        )
+
+
+async def run_interventions(pending: list) -> None:
+    """答题结束后逐个做干预实验，把结果和推断的环节写回 CaseResult"""
+    for i, (result, question, today, outputs, turn, gold_rows) in enumerate(pending, 1):
+        result.diagnosis = await diagnose_answer(
+            question, today, outputs, turn, gold_rows
+        )
+        if result.diagnosis:
+            d = result.diagnosis
+            result.diagnosed_stage = infer_stage(
+                d["oracle"]["passed"], d["unfiltered"]["passed"], d["control"]["passed"]
+            )
+        print(
+            f"[干预 {i}/{len(pending)}] {result.case_id}#{result.variant} "
+            f"{result.diagnosed_stage or '无法干预'}"
+        )
+
+
+async def attribute(
+    result: CaseResult,
+    item: dict,
+    turn: dict,
+    turn_index: int,
+    today: str,
+    pred_rows: list[dict] | None,
+    gold_rows: list[dict],
+    diag_cache: dict,
+) -> None:
+    """答错时补上错误类型（变异匹配）和结构差异事实，都不调用 LLM"""
+    if result.passed or not result.sql:
+        return
+    if pred_rows is not None:
+        result.error_type = await error_type(
+            turn,
+            item["category"],
+            today,
+            pred_rows,
+            gold_rows,
+            execute,
+            diag_cache,
+            (item["id"], turn_index),
+        )
+    result.diff_facts = explain(result.sql, turn["gold_sql"])
+
+
 async def evaluate_case(
-    item: dict, variant: str, question: str, predictor: str, gold_cache: dict
+    item: dict,
+    variant: str,
+    question: str,
+    predictor: str,
+    gold_cache: dict,
+    diag_cache: dict | None = None,
+    pending: list | None = None,
 ) -> CaseResult:
-    """答一道题并打分"""
+    """
+    答一道题并打分；答错时做变异匹配和结构差异
+
+    传入 pending 时，答错的作答连同问数图各节点的输出一起记下来，答题全部结束后再串行做干预实验
+    （干预的对照组要临时关掉全局 LLM 缓存，不能与其他题并发）
+    """
     turn = item["turns"][0]
     result = CaseResult(
         case_id=item["id"],
@@ -218,6 +291,7 @@ async def evaluate_case(
         result.sql = turn["gold_sql"] if predictor == "gold" else turn["trap_sql"]
 
     executable = False
+    pred_rows = None
     if result.sql:
         try:
             pred_rows = await execute(result.sql, today)
@@ -227,6 +301,17 @@ async def evaluate_case(
             )
         except Exception as e:
             result.error = result.error or f"执行失败：{getattr(e, 'orig', None) or e}"
+
+    await attribute(
+        result, item, turn, 0, today, pred_rows, gold_rows, diag_cache or {}
+    )
+    if (
+        pending is not None
+        and predictor == "agent"
+        and not result.passed
+        and result.sql
+    ):
+        pending.append((result, question, today, answer["outputs"], turn, gold_rows))
 
     result.stage = (
         STAGE_PASS
@@ -299,6 +384,10 @@ async def run(args) -> int:
         embedding_client_manager.init()
 
     gold_cache: dict = {}
+    # 变异 SQL 的执行结果按（题目, 轮次）缓存，原问法和换问法共用
+    diag_cache: dict = {}
+    # --diagnose 时记下答错的作答，答题全部结束后再做干预实验
+    pending: list | None = [] if args.diagnose and not multiturn else None
     semaphore = asyncio.Semaphore(args.concurrency)
     done = 0
 
@@ -309,13 +398,21 @@ async def run(args) -> int:
                 from evals.multiturn import evaluate_dialog
 
                 turns = await evaluate_dialog(
-                    item, args.predictor, args.multiturn, gold_cache
+                    item, args.predictor, args.multiturn, gold_cache, diag_cache
                 )
                 done += 1
                 marks = " ".join("✓" if t.passed else f"✗{t.stage}" for t in turns)
                 print(f"[{done}/{len(tasks)}] {item['id']} {marks}")
                 return turns
-            r = await evaluate_case(item, variant, question, args.predictor, gold_cache)
+            r = await evaluate_case(
+                item,
+                variant,
+                question,
+                args.predictor,
+                gold_cache,
+                diag_cache,
+                pending,
+            )
             done += 1
             print(
                 f"[{done}/{len(tasks)}] {r.case_id}#{r.variant} {'✓' if r.passed else '✗ ' + r.stage}"
@@ -338,6 +435,8 @@ async def run(args) -> int:
         results = [
             r for rs in await asyncio.gather(*(worker(*t) for t in tasks)) for r in rs
         ]
+        if pending:
+            await run_interventions(pending)
     finally:
         await dw_mysql_client_manager.close()
         if args.predictor == "agent":
@@ -354,6 +453,7 @@ async def run(args) -> int:
         "examples": app_config.knowledge.enable_examples,
         "semantic_check": app_config.agent.semantic_check,
         "llm_model": app_config.llm.model_name,
+        "diagnose": bool(args.diagnose),
     }
     if multiturn:
         meta["mode"] = args.multiturn
@@ -425,6 +525,11 @@ def main():
         "--no-semantic-check", action="store_true", help="关闭 SQL 语义检查"
     )
     parser.add_argument("--llm-cache", help="LLM 调用缓存文件，用于录制 / 回放")
+    parser.add_argument(
+        "--diagnose",
+        action="store_true",
+        help="对答错的单轮作答做干预实验（理想上下文 / 不过滤各重新生成一次，额外调用 LLM）",
+    )
     parser.add_argument("--baseline", help="基线 summary.json 路径")
     parser.add_argument(
         "--save-baseline", action="store_true", help="把本次结果保存为基线"
