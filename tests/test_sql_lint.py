@@ -8,7 +8,7 @@ SQL 语义检查测试
 import pytest
 import yaml
 
-from app.core.sql_lint import foreign_keys_from_refs, lint_sql
+from app.core.sql_lint import current_time_functions, foreign_keys_from_refs, lint_sql
 from evals.dataset import DEFAULT_DATASET, ROOT, load_dataset
 
 
@@ -73,3 +73,36 @@ def test_sibling_foreign_keys_allowed(fks):
 
 def test_unparseable_sql_is_ignored(fks):
     assert lint_sql("这不是 SQL", fks) == []
+
+
+@pytest.mark.parametrize(
+    "expr, expected",
+    [
+        ("CURDATE()", ["CURRENT_DATE"]),
+        ("CURRENT_DATE", ["CURRENT_DATE"]),
+        ("NOW()", ["NOW()"]),
+        ("SYSDATE()", ["SYSDATE()"]),
+        ("CURRENT_TIMESTAMP", ["CURRENT_TIMESTAMP()"]),
+        ("DATE_SUB(CURDATE(), INTERVAL 1 MONTH)", ["CURRENT_DATE"]),
+        ("YEAR(NOW())", ["NOW()"]),
+        ("UNIX_TIMESTAMP()", ["UNIX_TIMESTAMP()"]),
+        # 带参数的 UNIX_TIMESTAMP 只是日期转换，不取当前时间
+        ("UNIX_TIMESTAMP('2025-12-31')", []),
+        ("DATE('2025-12-31')", []),
+    ],
+)
+def test_current_time_functions(expr, expected):
+    found = current_time_functions(f"select {expr} from fact_order")
+    assert [f.upper() for f in found] == [e.upper() for e in expected]
+
+
+def test_current_time_is_reported(fks):
+    # relative_time 换问法里真实出现过的写法：用数据库当前日期算“上个月”
+    sql = """
+    select count(order_id) from fact_order
+    where pay_time is not null
+      and pay_time >= date_format(current_date - interval 1 month, '%Y-%m-01')
+      and pay_time < date_format(current_date, '%Y-%m-01')
+    """
+    issues = lint_sql(sql, fks)
+    assert len(issues) == 1 and "当前时间" in issues[0]

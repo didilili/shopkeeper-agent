@@ -9,16 +9,13 @@
 
 import asyncio
 
-from langchain_core.output_parsers import JsonOutputParser
-from langchain_core.prompts import PromptTemplate
 from langgraph.runtime import Runtime
 
 from app.agent.context import DataAgentContext
-from app.agent.llm import llm
+from app.agent.keyword_expansion import EXPANSION_FAILED, expand_keywords
 from app.agent.state import DataAgentState
 from app.core.log import logger
 from app.entities.value_info import ValueInfo
-from app.prompt.prompt_loader import load_prompt
 
 
 async def recall_value(state: DataAgentState, runtime: Runtime[DataAgentContext]):
@@ -37,16 +34,10 @@ async def recall_value(state: DataAgentState, runtime: Runtime[DataAgentContext]
 
         # 用 LLM 把用户问法扩展成“可能出现在字段值里的词”
         # 例如“华北地区”可以补充出“华北”，避免 SQL 条件值和真实存储值不一致
-        prompt = PromptTemplate(
-            template=load_prompt("extend_keywords_for_value_recall"),
-            input_variables=["query"],
-        )
-        # 字段值扩展 prompt 要求只输出 JSON 数组，解析后 result 就是 list[str]
-        output_parser = JsonOutputParser()
-        # LCEL 管道：填充提示词 -> 调用模型 -> 解析 JSON
-        chain = prompt | llm | output_parser
-
-        result = await chain.ainvoke({"query": query})
+        # 扩展失败（输出不是 JSON 数组）时降级为不扩展，只用原始关键词召回
+        result = await expand_keywords("extend_keywords_for_value_recall", query, step)
+        detail = EXPANSION_FAILED if result is None else None
+        result = result or []
 
         # 通用关键词和字段值扩展词一起检索 ES，尽量提高真实取值召回率；
         # 保序去重，保证每次运行的检索顺序一致（set 的顺序不固定，会让提示词变化、评测不可复现）
@@ -67,7 +58,10 @@ async def recall_value(state: DataAgentState, runtime: Runtime[DataAgentContext]
         # 写回 state 的是去重后的字段值实体，后续合并节点再决定如何组织上下文
         retrieved_value_infos: list[ValueInfo] = list(value_infos_map.values())
         logger.info(f"检索到字段取值：{list(value_infos_map.keys())}")
-        writer({"type": "progress", "step": step, "status": "success"})
+        writer(
+            {"type": "progress", "step": step, "status": "success"}
+            | ({"detail": detail} if detail else {})
+        )
         return {"retrieved_value_infos": retrieved_value_infos}
     except Exception as e:
         logger.error(f"{step} failed: {e}")

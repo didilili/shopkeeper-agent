@@ -10,7 +10,6 @@
 """
 
 import yaml
-from langchain_core.output_parsers import JsonOutputParser
 from langchain_core.prompts import PromptTemplate
 from langgraph.runtime import Runtime
 
@@ -18,6 +17,7 @@ from app.agent.context import DataAgentContext
 from app.agent.llm import llm
 from app.agent.state import SessionState
 from app.core.conversation import parse_answer
+from app.core.json_repair import LenientJsonOutputParser
 from app.core.log import logger
 from app.prompt.prompt_loader import load_prompt
 
@@ -38,7 +38,7 @@ async def answer_from_result(state: SessionState, runtime: Runtime[DataAgentCont
             template=load_prompt("answer_from_result"),
             input_variables=["question", "previous_question", "previous_sql", "rows"],
         )
-        chain = prompt | llm | JsonOutputParser()
+        chain = prompt | llm | LenientJsonOutputParser()
         output = await chain.ainvoke(
             {
                 "question": state["standalone"],

@@ -1396,7 +1396,7 @@
   turns:
     - question: 2025 年 12 月的浏览转化率是多少？
       paraphrases:
-        - 这个月浏览用户里有多大比例下单付款了
+        - 这个月的访购率是多少
       gold_sql: |
         select
           (select count(distinct user_id) from fact_order
@@ -1457,7 +1457,7 @@
   turns:
     - question: 2025 年 11 月浏览过美妆个护商品的用户中，有多少比例在当月买了美妆个护商品？
       paraphrases:
-        - 11 月美妆个护的浏览到购买转化率（按人）
+        - 11 月浏览过美妆个护的人里，当月买了美妆个护的占多少
       gold_sql: |
         select count(distinct buy.user_id) / count(distinct browse.user_id) as 转化率
         from (

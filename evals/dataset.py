@@ -23,6 +23,7 @@ from app.core.conversation import (
     INTENT_RESULT_QA,
     INTENTS,
 )
+from app.core.sql_lint import current_time_functions
 from app.core.sql_safety import ensure_readonly
 
 ROOT = Path(__file__).parents[1]
@@ -106,6 +107,9 @@ def check_structure(items: list[dict], per_category: int | None) -> list[str]:
                     ensure_readonly(turn.get(key, ""))
                 except ValueError as e:
                     errors.append(f"{where}: {key} 未通过只读校验：{e}")
+                # 评测题的答案必须只由题目的 today 决定，不能依赖跑评测时的数据库时间
+                if functions := current_time_functions(turn.get(key, "")):
+                    errors.append(f"{where}: {key} 使用了当前时间函数 {functions}")
     return errors
 
 

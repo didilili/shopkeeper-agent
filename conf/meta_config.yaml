@@ -639,7 +639,7 @@ metrics:
       - fact_order.pay_time
     alias: [退款金额占比, 退货率, 售后率]
   - name: 浏览转化率
-    description: 浏览过商品的用户中完成支付的比例。计算口径：同一时间范围内，支付买家数 / 浏览用户数，浏览用户数 = COUNT(DISTINCT fact_user_behavior.user_id)，条件 behavior_type = '浏览'。
+    description: 访购率，衡量浏览用户转化为支付买家的程度。计算口径：同一时间范围内，支付买家数 / 浏览用户数，两个人数分别统计，分子不要求是浏览过的用户。浏览用户数 = COUNT(DISTINCT fact_user_behavior.user_id)，条件 behavior_type = '浏览'；支付买家数 = 已支付订单（fact_order.pay_time IS NOT NULL）的 COUNT(DISTINCT fact_order.user_id)。问题明确限定人群时（如“浏览过某类商品的用户中，有多少比例买了”），按问题取两类用户的交集，不套用本口径。
     relevant_columns:
       - fact_user_behavior.user_id
       - fact_user_behavior.behavior_type
@@ -660,6 +660,9 @@ terms:
   - name: 销售额
     definition: 默认指支付金额，只统计已支付订单（fact_order.pay_time IS NOT NULL），时间按支付日期 fact_order.pay_date_id 筛选。按商品、类目、品牌、活动拆分时使用订单明细 fact_order_item.pay_amount，不要对订单表金额关联明细后求和。
     alias: [成交额, 卖了多少钱, 营收]
+  - name: 销量
+    definition: 商品卖了多少件，默认只统计已支付订单：对订单明细的 fact_order_item.quantity 求和，关联订单表并要求 fact_order.pay_time IS NOT NULL，时间按支付日期 fact_order.pay_date_id 筛选；按活动统计时按 fact_order_item.activity_id 归因，与日期无关。不要用订单表上记录整单件数的字段关联明细后求和（会重复计算）。问“下单件数”时才按下单口径统计。
+    alias: [卖出, 售出, 卖了多少件, 件数, 销售件数]
   - name: 下单
     definition: 下单相关的统计包含未支付和已取消的订单，时间按下单日期 fact_order.order_date_id 筛选，不要求 fact_order.pay_time 不为空。
     alias: [拍下]

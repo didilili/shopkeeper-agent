@@ -8,6 +8,9 @@ EXPLAIN 只能保证 SQL 能执行，保证不了业务上正确。本模块利�
    T 的每一行会按 C 的行数被复制，金额被重复计算。例如订单金额关联订单明细后求和
 2. 关联条件不符合 ref：两张物理表的等值 JOIN 条件既不是 ref 声明的外键关系，
    也不是两个外键指向同一个目标字段，大概率连错了列
+3. 取数据库当前时间：CURDATE()、NOW() 等函数取的是数据库服务器的时间，而问数的“今天”
+   由上下文注入（可配置成历史日期），两者不一致时“上个月”“最近一周”就会算错；
+   相对时间必须按上下文给出的当前日期换算成具体日期
 
 只检查同一层 SELECT 内直接出现的物理表；子查询、派生表会被当作独立的一层分别检查，
 EXISTS / IN 子查询这种不会扇出的写法因此不会被误报
@@ -151,6 +154,70 @@ def _check_join_conditions(
     return list(dict.fromkeys(issues))
 
 
+# 取当前时间的函数：sqlglot 把一部分解析成专门的节点类型，另一部分（NOW、SYSDATE 等）解析成匿名函数
+_CURRENT_TIME_TYPES = tuple(
+    t
+    for t in (
+        getattr(exp, name, None)
+        for name in (
+            "CurrentDate",
+            "CurrentDatetime",
+            "CurrentTime",
+            "CurrentTimestamp",
+            "Localtime",
+            "Localtimestamp",
+            "UtcDate",
+            "UtcTime",
+            "UtcTimestamp",
+        )
+    )
+    if t is not None
+)
+_CURRENT_TIME_NAMES = {
+    "CURDATE",
+    "CURTIME",
+    "NOW",
+    "SYSDATE",
+    "LOCALTIME",
+    "LOCALTIMESTAMP",
+    "UTC_DATE",
+    "UTC_TIME",
+    "UTC_TIMESTAMP",
+}
+
+
+def current_time_functions(sql: str, dialect: str = "mysql") -> list[str]:
+    """SQL 里取数据库当前时间的函数（如 CURDATE()、NOW()），解析失败时返回空列表"""
+    try:
+        tree = sqlglot.parse_one(sql, read=dialect)
+    except sqlglot.errors.ParseError:
+        return []
+    found: list[str] = []
+    for node in tree.walk():
+        if isinstance(node, _CURRENT_TIME_TYPES):
+            found.append(node.sql(dialect=dialect))
+        elif isinstance(node, exp.Anonymous):
+            name = node.name.upper()
+            # UNIX_TIMESTAMP 只有不带参数时才是“当前时间”
+            if name in _CURRENT_TIME_NAMES or (
+                name == "UNIX_TIMESTAMP" and not node.expressions
+            ):
+                found.append(f"{name}()")
+    return list(dict.fromkeys(found))
+
+
+def _check_current_time(sql: str, dialect: str) -> list[str]:
+    """规则 3：不允许用数据库当前时间计算相对时间"""
+    functions = current_time_functions(sql, dialect)
+    if not functions:
+        return []
+    return [
+        f"使用了 {'、'.join(functions)}：它们取的是数据库服务器的当前时间，"
+        "不一定是本次问数的“今天”。相对时间（今年、上个月、最近 7 天等）请按上下文给出的"
+        "当前日期换算成具体日期，例如 pay_date_id BETWEEN 20251101 AND 20251130"
+    ]
+
+
 def lint_sql(sql: str, fks: list[ForeignKey], dialect: str = "mysql") -> list[str]:
     """返回 SQL 中的业务逻辑问题列表，为空表示没有发现问题；解析失败时不报（交给只读校验处理）"""
     try:
@@ -164,4 +231,5 @@ def lint_sql(sql: str, fks: list[ForeignKey], dialect: str = "mysql") -> list[st
             continue
         issues += _check_fanout(select, tables, fks)
         issues += _check_join_conditions(select, tables, fks)
+    issues += _check_current_time(sql, dialect)
     return list(dict.fromkeys(issues))

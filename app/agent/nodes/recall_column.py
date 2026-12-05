@@ -9,16 +9,13 @@
 
 import asyncio
 
-from langchain_core.output_parsers import JsonOutputParser
-from langchain_core.prompts import PromptTemplate
 from langgraph.runtime import Runtime
 
 from app.agent.context import DataAgentContext
-from app.agent.llm import llm
+from app.agent.keyword_expansion import EXPANSION_FAILED, expand_keywords
 from app.agent.state import DataAgentState
 from app.core.log import logger
 from app.entities.column_info import ColumnInfo
-from app.prompt.prompt_loader import load_prompt
 
 
 async def recall_column(state: DataAgentState, runtime: Runtime[DataAgentContext]):
@@ -37,16 +34,10 @@ async def recall_column(state: DataAgentState, runtime: Runtime[DataAgentContext
         embedding_client = runtime.context["embedding_client"]
 
         # 用 LLM 把用户问法扩展成“字段语义”列表，例如“销售总额”可扩展出“销售金额”
-        prompt = PromptTemplate(
-            template=load_prompt("extend_keywords_for_column_recall"),
-            input_variables=["query"],
-        )
-        # 提示词要求模型只输出 JSON 数组，解析后 result 就是 list[str]
-        output_parser = JsonOutputParser()
-        # LCEL 管道：填充提示词 -> 调用模型 -> 解析 JSON
-        chain = prompt | llm | output_parser
-
-        result = await chain.ainvoke({"query": query})
+        # 扩展失败（输出不是 JSON 数组）时降级为不扩展，只用原始关键词召回
+        result = await expand_keywords("extend_keywords_for_column_recall", query, step)
+        detail = EXPANSION_FAILED if result is None else None
+        result = result or []
 
         # 原始关键词和 LLM 扩展词一起参与召回；保序去重，避免重复请求同一关键词，
         # 也保证每次运行的检索顺序一致（set 的顺序不固定，会让提示词变化、评测不可复现）
@@ -69,7 +60,10 @@ async def recall_column(state: DataAgentState, runtime: Runtime[DataAgentContext
         retrieved_column_infos: list[ColumnInfo] = list(column_info_map.values())
         logger.info(f"检索到字段信息：{list(column_info_map.keys())}")
 
-        writer({"type": "progress", "step": step, "status": "success"})
+        writer(
+            {"type": "progress", "step": step, "status": "success"}
+            | ({"detail": detail} if detail else {})
+        )
         return {"retrieved_column_infos": retrieved_column_infos}
     except Exception as e:
         logger.error(f"{step} failed: {e}")

@@ -131,14 +131,14 @@ extract_keywords ─┬─ recall_column    ─┐
 | 节点 | 做什么 | 依赖 |
 | --- | --- | --- |
 | `extract_keywords` | jieba TF-IDF + 词性过滤，并把原始问题也加入关键词 | 无 |
-| `recall_column` / `recall_metric` | LLM 扩展检索词 → 批量 Embedding → 并发查 Qdrant（余弦阈值、top N 来自配置）→ 按 id 去重 | LLM、TEI、Qdrant |
+| `recall_column` / `recall_metric` | LLM 扩展检索词（`app/agent/keyword_expansion.py`，三个召回节点共用；扩展失败时降级为只用原始关键词，`success` 事件带 `detail` 说明）→ 批量 Embedding → 并发查 Qdrant（余弦阈值、top N 来自配置）→ 按 id 去重 | LLM、TEI、Qdrant |
 | `recall_value` | LLM 扩展取值候选 → 并发 ES `match` 检索（BM25 `min_score` 来自配置）→ 按 id 去重 | LLM、ES |
 | `recall_knowledge` | 业务术语按名称/别名精确匹配（`scroll_all` 取全部术语）；按问题向量召回已验证问答示例（`knowledge.*` 配置，可关闭） | Qdrant、TEI |
 | `merge_retrieved_info` | 以 column_id 合并各路结果；补齐指标依赖字段、术语定义里引用的字段（`columns_in_text`）、把命中取值并入 `examples`、示例 SQL 用到的表；用 `app/agent/join_path.py` 按外键 `ref` 关系图补上候选表之间缺失的中间表；为每张表补齐主外键；产出 `table_infos` / `metric_infos`（外键字段带 `ref`） | Meta MySQL |
-| `filter_table` / `filter_metric` | LLM 只返回“保留哪些”（JSON），程序按名字裁剪出新结构 | LLM |
+| `filter_table` / `filter_metric` | LLM 只返回“保留哪些”（JSON），程序按名字裁剪出新结构；输出格式不对时保留全部候选（`success` 事件带 `detail`），不中断流程 | LLM |
 | `add_extra_context` | 日期/星期/季度（季度是整数，和 `dim_date.quarter` 一致；`agent.today` 配置了就用它，否则用真实日期）+ 数据库方言/版本 | DW MySQL |
 | `generate_sql` | 上下文以 YAML 形式塞进 Prompt（含命中的术语和召回的示例），`clean_sql` 清洗后写入 `sql`，并把 `correct_attempts` 置 0 | LLM |
-| `validate_sql` | 只读校验（sqlglot）+ `EXPLAIN` + 语义检查（`app/core/sql_lint.py`：扇出聚合、关联条件不符合 `ref`，`agent.semantic_check` 开关）；问题写进 `error` 并发 `status: error`。EXPLAIN 失败且修正次数用完时抛异常；**只剩语义问题时不抛，告警后照常执行**，问题留在 `lint_issues` | DW MySQL、Meta MySQL |
+| `validate_sql` | 只读校验（sqlglot）+ `EXPLAIN` + 语义检查（`app/core/sql_lint.py`：扇出聚合、关联条件不符合 `ref`、用 `CURDATE()` / `NOW()` 等取数据库当前时间，`agent.semantic_check` 开关）；问题写进 `error` 并发 `status: error`。EXPLAIN 失败且修正次数用完时抛异常；**只剩语义问题时不抛，告警后照常执行**，问题留在 `lint_issues` | DW MySQL、Meta MySQL |
 | `correct_sql` | 带完整上下文 + 报错做最小修正，覆盖 `sql`，`correct_attempts + 1`，然后回到 `validate_sql` | LLM |
 | `run_sql` | 只读校验后执行，最多 `agent.max_result_rows` 行、超时 `agent.max_execution_ms`；结果写回 `result` / `truncated` 并发 `result` 事件 | DW MySQL |
 
@@ -181,6 +181,7 @@ extract_keywords ─┬─ recall_column    ─┐
   - 角色扮演维度：`dim_date` 被 `order_date_id` / `pay_date_id` / `apply_date_id` / `date_id` 引用；`dim_region` 被 `fact_order.receiver_region_id`（收货城市）和 `dim_user.region_id`（常住城市）引用
   - 已支付 = `fact_order.pay_time IS NOT NULL`；订单状态不随退款变化，退款只看 `fact_refund.refund_status = '退款成功'`
   - 金额：订单头 `order_amount = total_amount − discount_amount + freight_amount`；明细 `pay_amount = item_amount − discount_amount`（不含运费）；订单头与明细关联后对订单头金额求和会扇出
+- 浏览转化率按“支付买家数 ÷ 浏览用户数”分别统计（访购率）；问题明确限定人群（“浏览过某类商品的用户中有多少比例买了”）时按问题取交集，`funnel_02` / `funnel_03` 是这一类
 - 指标口径（`conf/meta_config.yaml` 的 13 个指标，description 里写明公式，会原样进入 SQL 生成 Prompt）：下单金额（GMV，含未支付）、支付金额（销售额的默认口径）、净支付金额、下单/支付订单数、支付买家数、客单价、笔单价（AOV）、件单价（ASP）、毛利、退款率、浏览转化率、复购率
 - 生成器内部金额按“分”做整数运算，保证订单头与明细严格对平；`tests/test_dw_generator.py` 校验这些不变式和可复现性。**改生成器会改变数据，未来评测集的标准答案要随之重算**
 - `docker/snapshot/dw_snapshot.sql.gz`：同一份数据的自包含 SQL 快照（建库 + 建表 + 数据，约 5 MB，解压 34 MB），由 `export_dw_sql` 从生成器直接渲染，字节级可复现；导入后与 `generate_dw_data` 写入的逐表 `CHECKSUM TABLE` 一致。`tests/test_export_dw_sql.py` 会检查它是否过期（约 5 秒）。导入方法和探查用 SQL 见 `docker/snapshot/README.md`
@@ -194,9 +195,9 @@ extract_keywords ─┬─ recall_column    ─┐
 - 日志统一 `from app.core.log import logger`（loguru，自动带 request_id），不要用 `print` 或标准库 `logging`
 - Prompt 放 `prompts/<name>.prompt`，用 `load_prompt("<name>")` 读取、`PromptTemplate` 渲染。模板里的字面量花括号要写成 `{{ }}`（见 `filter_table_info.prompt`）
 - `meta_config.yaml`：表描述写明粒度（一行代表什么）；外键必须写 `ref: 表名.字段名`；只对取值有限的文本字段开 `sync: true`；`tests/test_meta_config.py` 会检查它和 `dw.sql` 的表字段完全一致
-- 业务术语写在 `meta_config.yaml` 的 `terms`：定义里涉及的字段必须写成 `表名.字段名`（构建时校验存在，问数时补进候选）；只放必须靠业务约定才能确定的口径
+- 业务术语写在 `meta_config.yaml` 的 `terms`：定义里涉及的字段必须写成 `表名.字段名`（构建时校验存在，问数时补进候选）；只放必须靠业务约定才能确定的口径。因为写出的字段会被补进候选上下文，不想让模型用的字段（如“不要用 X 字段”）不要写出字段名；别名只放通用说法，不要为某道评测题专门加词
 - 已验证问答示例写在 `conf/sql_examples.yaml`：每条都要在数仓上执行过；覆盖“写法模式”，年份、实体、问法要与评测题不同（`evals/dataset.py` 会做相似度检查）
-- 需要结构化输出的节点用 `JsonOutputParser`，Prompt 里明确“仅输出 JSON”；让 LLM 只做选择，结构裁剪由程序完成
+- 需要结构化输出的节点用 `app/core/json_repair.py` 的 `LenientJsonOutputParser`（先按标准 JSON 解析，失败后把结构位置上的全角引号、逗号、冒号换成半角再解析，字符串内容不动），Prompt 里明确“仅输出 JSON”；让 LLM 只做选择，结构裁剪由程序完成；输出仍不合法时节点要有降级（不扩展、保留全部候选、退回原问题），不要让整条流程中断
 - 给 LLM 的结构化上下文一律 `yaml.dump(..., allow_unicode=True, sort_keys=False)`
 - 任何要在数仓上执行的 SQL 都必须经过 `app/core/sql_safety.py` 的 `ensure_readonly`（`DWMySQLRepository.validate/run` 已内置）；LLM 产出的 SQL 先过 `clean_sql`
 - 检索阈值、集合/索引名、SQL 闭环参数等可调项放进 `conf/app_config.yaml`，不要在代码里写死
@@ -224,7 +225,7 @@ extract_keywords ─┬─ recall_column    ─┐
 - `evals/datasets/traps.yaml`：10 类业务口径陷阱 × 5 题（下单与支付口径、订单头/明细扇出、退款扣减、日期角色、地区角色、雪花关联、去重计数、活动归因、相对时间、漏斗分母），“今天”统一是 2025-12-31。每题有标准 SQL `gold_sql`、典型错误写法 `trap_sql` 及其说明、用于归因的 `expect`（表 / 指标 / 取值）
 - 题目口径以 `meta_config.yaml` 的指标定义为准：“销售额”= 支付金额（`pay_time IS NOT NULL`，按 `pay_date_id` 筛时间）；按商品/类目/品牌/活动拆分金额用明细 `pay_amount`；退款只认“退款成功”
 - `evals/compare.py`：结果等价判定（忽略列名和列顺序、允许多出列、数值相对误差 1e-9、接受预测值四舍五入到 1~4 位小数、比率列（标准值都在 [-1, 1] 内且不全是整数）允许 ×100、只有 `order_matters` 才比较行顺序，否则按二分图匹配比较多重集合，判定与行顺序无关；时间标签换算：整列是同一年的“年月”标签（`'2025-01'`、`202501`、`'2025年1月'`）时可按月份数字与标准列比较，日期 `'2025-12-25'` 与日期键 `20251225` 互认），`tests/test_compare.py` 覆盖每条规则。放宽判分规则后必须重跑 `check_dataset` 和 `--predictor trap`，确认没有把错误写法判对
-- `evals/dataset.py`：不连库的静态检查（pytest 会跑）；`evals/check_dataset.py`：连数仓执行标准 SQL 和错误写法
+- `evals/dataset.py`：不连库的静态检查（pytest 会跑；含标准 SQL 和错误写法不得使用 `CURDATE()` 等当前时间函数）；`evals/check_dataset.py`：连数仓执行标准 SQL 和错误写法
 - 评测题依赖生成数据：**改了 `dw_generator.py` 或数据规模后必须重跑 `check_dataset`**，个别题的区分度可能因此消失（例如 `date_role_01` 只差 1 单）
 - `evals/runner.py`：答题打分。`--predictor agent` 用问数图答题，并通过 `graph.astream(stream_mode=["updates", "custom"])` 捕获每个节点的输出做归因（召回遗漏 → 过滤误删 → SQL 不可执行 → 结果不符，`evals/scoring.py`）；`gold` / `trap` 用标准 SQL / 错误写法作答，应分别为 100% / 0%，用来自检打分逻辑。支持 `--paraphrases`、`--no-examples`、`--no-semantic-check`、`--llm-cache`（`evals/llm_cache.py`，sqlite 录制回放，录制好的 `evals/.cache/glm-5.3-flash.sqlite` 随仓库提交，可直接回放，其余缓存文件仍忽略）、`--baseline` / `--save-baseline`。与基线比较（`compare_with_baseline`）给出三档结论：**退化**（出现基线里没有的必过题失败、在两次评测共同的作答上准确率下降超过 `--max-accuracy-drop`、没有共同作答、平均调用次数上升超过 30%，退出码 1）、**需人工确认**（没退化但有作答由对变错，退出码 0）、**通过**；基线里就失败的必过题只提醒不算退化。执行标准 SQL 和模型 SQL 时用 `SET TIMESTAMP` 把会话时间固定为题目 `today` 的 23:59:59（`execute(sql, today)`，结束后恢复，避免连接池复用时泄漏），模型 SQL 里的 `CURDATE()` / `NOW()` 按题目的“今天”计算，分数不随跑评测的日期变化（`SYSDATE()` 不受影响）。报告在 `evals/reports/`（已 gitignore）
 - `evals/datasets/multiturn.yaml`：22 段对话（省略、追加条件、换维度 / 下钻、引用上一轮结果、纠正口径、新话题、需要反问），48 轮；第 2 轮起标注 `gold_intent` / `gold_standalone`。`result_qa` 轮另有 `gold_answer_contains`（直接回答时回答里必须出现的内容，`check_dataset` 会确认它们出现在标准结果里），Agent 退回查库时仍按 `gold_sql` 判分；`clarify` 轮另有 `clarify_reply`（扮演用户回答反问），`gold_standalone` / `gold_sql` 是澄清之后的问题和答案
@@ -256,7 +257,7 @@ extract_keywords ─┬─ recall_column    ─┐
 - 未修复（多轮）：直接回答只做子串匹配；free 模式下前一轮失败后改为查库，意图会被记为错误
 
 **其他**
-- `filter_table` / `filter_metric` / `recall_*` 用 `JsonOutputParser`，模型输出格式不对会直接抛异常中断整条流程，没有重试或降级
+- JSON 容错只修全角标点；其他格式错误（缺括号、输出了解释文字）仍会触发降级：检索词扩展失败时召回只用原始关键词，过滤失败时上下文变长，两者都可能影响准确率，但不会中断流程。没有重试
 - 语义检查只看同一层 SELECT 里直接出现的物理表，派生表 / CTE 里的扇出不会被发现；它是提示而非硬约束，修正次数用完仍会执行
 - 已验证问答示例会显著影响评测分数：衡量模型本身的能力时用 `--no-examples` 做对照；示例与评测题的相似度检查是文本层面的，不能完全排除“写法模式”层面的提示
 - 关联路径补全只在候选表“不连通”时才加表；若召回已经带进了经由维度表的关联（如同时召回了 `dim_shop` 和 `dim_sku`），是否扇出取决于模型按 `ref` 写 JOIN 的质量

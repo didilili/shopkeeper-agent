@@ -6,7 +6,7 @@
 """
 
 import yaml
-from langchain_core.output_parsers import JsonOutputParser
+from langchain_core.exceptions import OutputParserException
 from langchain_core.prompts import PromptTemplate
 from langgraph.runtime import Runtime
 
@@ -14,6 +14,7 @@ from app.agent.context import DataAgentContext
 from app.agent.llm import llm
 from app.agent.nodes.recall_knowledge import format_terms
 from app.agent.state import DataAgentState, TableInfoState
+from app.core.json_repair import LenientJsonOutputParser
 from app.core.log import logger
 from app.prompt.prompt_loader import load_prompt
 
@@ -35,25 +36,40 @@ async def filter_table(state: DataAgentState, runtime: Runtime[DataAgentContext]
             input_variables=["query", "table_infos", "terms"],
         )
         # filter_table_info prompt 要求模型只输出 JSON 对象：表名 -> 字段名列表
-        output_parser = JsonOutputParser()
-        # LCEL 管道：填充提示词 -> 调用模型 -> 解析 JSON
+        output_parser = LenientJsonOutputParser()
+        # LCEL 管道：填充提示词 -> 调用模型 -> 解析 JSON（容忍全角标点）
         chain = prompt | llm | output_parser
 
-        result = await chain.ainvoke(
-            {
-                "query": query,
-                "terms": format_terms(state.get("term_infos", [])),
-                "table_infos": yaml.dump(
-                    table_infos, allow_unicode=True, sort_keys=False
-                ),
-            }
-        )
+        try:
+            result = await chain.ainvoke(
+                {
+                    "query": query,
+                    "terms": format_terms(state.get("term_infos", [])),
+                    "table_infos": yaml.dump(
+                        table_infos, allow_unicode=True, sort_keys=False
+                    ),
+                }
+            )
+            if not isinstance(result, dict):
+                raise OutputParserException(f"期望 JSON 对象，实际是 {result!r}")
+        except OutputParserException as e:
+            # 过滤只是为了缩短上下文：输出格式不对时保留全部候选，让生成 SQL 照常进行
+            logger.warning(f"{step}：输出格式不对，保留全部候选表：{e}")
+            writer(
+                {
+                    "type": "progress",
+                    "step": step,
+                    "status": "success",
+                    "detail": "过滤结果格式不对，保留全部候选表",
+                }
+            )
+            return {"table_infos": table_infos}
         # 模型只负责选择，程序根据选择结果从原始 TableInfoState 中裁剪，避免模型重写复杂结构出错
         filtered_table_infos: list[TableInfoState] = []
         # 构造新的表结构而不是原地修改 state 里的对象，避免影响其他节点读到的数据
         for table_info in table_infos:
             if table_info["name"] in result:
-                selected_columns = result[table_info["name"]]
+                selected_columns = result[table_info["name"]] or []
                 filtered_table_infos.append(
                     TableInfoState(
                         name=table_info["name"],

@@ -14,7 +14,6 @@
 
 from datetime import date
 
-from langchain_core.output_parsers import JsonOutputParser
 from langchain_core.prompts import PromptTemplate
 from langgraph.runtime import Runtime
 
@@ -30,6 +29,7 @@ from app.core.conversation import (
     merge_clarification,
     parse_rewrite,
 )
+from app.core.json_repair import LenientJsonOutputParser
 from app.core.log import logger
 from app.prompt.prompt_loader import load_prompt
 
@@ -66,7 +66,7 @@ async def contextualize(state: SessionState, runtime: Runtime[DataAgentContext])
                 template=load_prompt("contextualize_question"),
                 input_variables=["history", "question"],
             )
-            chain = prompt | llm | JsonOutputParser()
+            chain = prompt | llm | LenientJsonOutputParser()
             output = await chain.ainvoke(
                 {
                     "history": format_history(history, conf.history_turns)
