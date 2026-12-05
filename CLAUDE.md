@@ -233,7 +233,7 @@ extract_keywords ─┬─ recall_column    ─┐
 - 单轮 runner 仍直接调用单轮图（不经过会话图），单轮基线不受多轮改造影响；单轮模式会跳过多轮题
 - `notebooks/eval_tutorial.ipynb`：评测教程（思路、判分规则演示、在库自检、单题追踪、归因、真实结果解读、Windows 差异附录）。第 9～10 节读取 `evals/results/glm-5.3-flash/`
 - `notebooks/eval_code_walkthrough.ipynb`：评测代码精读（逐文件讲设计取舍、用小实验找判分器漏洞、带着问题重读真实结果、问题清单与练习）。用 `ast` 从源文件取代码展示，不导入 `app.conf.app_config`、不需要 LLM key；第 4 节和 10.5 节连数仓，连不上时跳过。改了 `evals/` 的函数名要同步检查它
-- `evals/results/<模型>/<实验名>/`：提交进仓库的真实评测结果（从 `evals/reports/<时间戳>/` 复制的 `summary.json`、`results.jsonl`、`summary.md`），实验名为 `baseline`（含换问法）、`no_examples`、`no_lint`、`mt_teacher`、`mt_free`，以及多轮第一阶段代码的 `mt_teacher_phase1`、`mt_free_phase1`（对照用）；`evals/baselines/<模型>.json` 是回归门禁用的基线。当前结果：单轮 91%（原问法 96%），多轮自由对话追问轮 96%；剩余失败里 JSON 解析（模型输出全角引号）约占一半
+- `evals/results/<模型>/<实验名>/`：提交进仓库的真实评测结果（从 `evals/reports/<时间戳>/` 复制的 `summary.json`、`results.jsonl`、`summary.md`），实验名为 `baseline`（含换问法）、`no_examples`、`no_lint`、`mt_teacher`、`mt_free`，多轮第一阶段代码的 `mt_teacher_phase1`、`mt_free_phase1`（对照用），以及单轮质量优化的前后对照：`evalfix` / `mt_free_evalfix`（修复评测工具之后、快速修复之前）、`quickfix` / `mt_free_quickfix`（JSON 容错、“销量”术语、浏览转化率口径、禁止取数据库当前时间之后），两组用相同命令在同一环境回放；`evals/baselines/<模型>.json` 是回归门禁用的基线（仍是最初的 `baseline`，91%，尚未更新）。当前结果（`quickfix`）：单轮 98%（98/100，`evalfix` 为 92%），多轮自由对话全部轮次 98%（47/48）、整段对话 21/22。剩余失败：`funnel_04` 原问法按下单时间 `order_time` 筛选（日期角色错误，录制进缓存后回放会稳定复现）、`activity_01` 换问法有歧义（按商品拆分）、`mt_clarify_01` 该反问没反问。注意：这几项修复都是看了评测失败后做的，又在同一批题上验证，提升幅度偏乐观；`funnel_03` 换问法改过措辞，前后不完全可比
 
 ## 已知问题与陷阱
 
