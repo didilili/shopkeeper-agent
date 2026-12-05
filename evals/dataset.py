@@ -29,6 +29,7 @@ from app.core.sql_safety import ensure_readonly
 ROOT = Path(__file__).parents[1]
 DEFAULT_DATASET = ROOT / "evals" / "datasets" / "traps.yaml"
 MULTITURN_DATASET = ROOT / "evals" / "datasets" / "multiturn.yaml"
+ANALYTICS_DATASET = ROOT / "evals" / "datasets" / "analytics.yaml"
 EXAMPLES_FILE = ROOT / "conf" / "sql_examples.yaml"
 # 示例与评测题的问题文本相似度超过该值视为泄漏
 LEAKAGE_THRESHOLD = 0.8

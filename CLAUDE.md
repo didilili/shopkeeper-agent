@@ -36,6 +36,8 @@ uv run python -m evals.runner --multiturn teacher   # 多轮评测（默认 eval
 uv run python -m evals.runner --diagnose       # 答错的单轮作答再做干预实验，推断错在召回、过滤、生成还是偶然（额外调用 LLM）
 uv run python -m evals.diagnose evals/results/glm-5.3-flash/evalfix   # 给已有评测结果补错误类型和结构差异（只连 MySQL，不调用 LLM）
 uv run python -m evals.check_dataset -d evals/datasets/multiturn.yaml --per-category 0   # 校验多轮评测题（每一轮都检查）
+uv run python -m evals.runner -d evals/datasets/analytics.yaml --paraphrases   # 复杂分析题（窗口函数、同期群等）；校验用 check_dataset -d ... --per-category 0
+LLM_MODEL=glm-4.5-air LLM_THINKING=false uv run python -m evals.runner --llm-cache evals/.cache/glm-4.5-air.sqlite   # 换模型 / 关闭深度思考做对照
 
 # 单独调试
 uv run python -m app.agent.graph               # 不经 HTTP 跑一遍完整问数图（问题写死在文件末尾）
@@ -153,7 +155,7 @@ extract_keywords ─┬─ recall_column    ─┐
 - `SessionState` / `Turn`（同在 `state.py`）：会话图的状态，见上一节；`history` 是唯一带 reducer 的字段
 - `DataAgentState`（`app/agent/state.py`，TypedDict，**没有任何 reducer**）：单轮图节点间传递的业务数据。并行节点必须写互不相同的 key，否则 LangGraph 会报并发更新冲突；要让多个并行节点写同一个 key，需要给该字段加 `Annotated[..., reducer]`
 - `DataAgentContext`（`app/agent/context.py`）：仓储、Embedding 客户端等外部依赖，节点通过 `runtime.context[...]` 取用，不放进 State（也就不进检查点）；会话图和单轮图共用同一个 context。组装统一走 `QueryService.from_sessions(meta_session, dw_session).build_context()`（调试入口和评测 runner 都用它），HTTP 接口走 `api/dependencies.py`
-- LLM 是 `app/agent/llm.py` 的模块级单例（`init_chat_model(model_provider="openai")`，`temperature=0`），节点直接 `import llm`；默认是智谱开放平台的 `glm-5.3-flash`（`https://open.bigmodel.cn/api/paas/v4/`），换 OpenAI 兼容平台只改 `conf/app_config.yaml` 的 `llm` 段
+- LLM 是 `app/agent/llm.py` 的模块级单例（`init_chat_model(model_provider="openai")`，`temperature=0`），节点直接 `import llm`；默认是智谱开放平台的 `glm-5.3-flash`（`https://open.bigmodel.cn/api/paas/v4/`），换 OpenAI 兼容平台只改 `conf/app_config.yaml` 的 `llm` 段。`model_name` 可以用环境变量 `LLM_MODEL` 临时覆盖；`llm.thinking`（环境变量 `LLM_THINKING=true/false`）控制智谱的深度思考参数，**不设置时不传这个参数**（平台默认开启），请求和 LLM 缓存键与原来完全相同；设置后会进入缓存键，与默认模式分开缓存
 
 ### SSE 协议（前后端契约）
 
@@ -214,6 +216,7 @@ extract_keywords ─┬─ recall_column    ─┐
 - **会话图加节点 / 分支**：`app/agent/nodes/<node>.py`（参数类型是 `SessionState`）→ `session_graph.py` 的 `build_session_graph` → 新的本轮字段加到 `SessionState` 并保证每轮覆盖 → `StepRail.tsx`。意图取值改动同步 `app/core/conversation.py` 的 `INTENTS`、`prompts/contextualize_question.prompt`、`frontend/src/types/agent.ts` 的 `Intent` 和 `MessageBubble.tsx` 的 `intentLabels`
 - **新增多轮评测题**：加到 `evals/datasets/multiturn.yaml`（第 2 轮起必须有 `gold_intent`、`gold_standalone`，`trap_sql` 一般是“没有正确承接上文”的写法）→ `uv run python -m evals.check_dataset -d evals/datasets/multiturn.yaml --per-category 0` → `uv run pytest`（`tests/test_eval_dataset.py` 固定了 20 段对话）。改写 Prompt 的 few-shot 示例与评测题不要用相同的实体和年份（示例用 2024 年）
 - **数仓加表/字段/指标**：改 `docker/mysql/dw.sql` → 改 `app/scripts/dw_generator.py` 生成对应数据 → 改 `conf/meta_config.yaml`（外键加 `ref`）→ 跑 `generate_dw_data`（会按 dw.sql 重建表）→ 重跑知识库构建（删除了表或指标时加 `--reset`）→ `export_dw_sql` 重新导出快照（同步更新 `docker/snapshot/README.md` 的关系表）→ `uv run pytest`
+- **新增复杂分析题**：加到 `evals/datasets/analytics.yaml`（字段同 traps.yaml，每类 1 题，不按类别固定题数）→ `uv run python -m evals.check_dataset -d evals/datasets/analytics.yaml --per-category 0` → `uv run pytest`（`tests/test_eval_dataset.py` 固定了 11 题；`tests/test_sql_lint.py` 要求全部评测集的标准 SQL 都不被语义检查误报）
 - **新增评测题**：加到 `evals/datasets/traps.yaml`（字段说明见文件头）→ 每题必须有 `gold_sql` 和一条典型错误写法 `trap_sql` → `uv run python -m evals.check_dataset` 确认错误写法的结果与标准答案不同、保留两位小数后仍可区分 → `uv run pytest`（每类题数在 `tests/test_eval_dataset.py` 里固定为 5，增加题数时同步修改）
 - **新增业务术语 / 问答示例**：改 `meta_config.yaml` 的 `terms` 或 `conf/sql_examples.yaml` → `uv run python -m evals.check_dataset`（示例能执行、不泄漏）→ 重跑知识库构建
 - **新增变异算子（失败归因）**：`evals/mutations.py` 的 `OPERATORS` 加一个原地改写语法树、返回是否改动的函数和中文错误类型 → `tests/test_mutations.py` 加用例（`test_every_gold_sql_mutates_cleanly` 会检查全部标准 SQL 的变异都能重新解析）→ `--predictor trap` 自检：每次失败都应归到具体错误类型
@@ -235,6 +238,7 @@ extract_keywords ─┬─ recall_column    ─┐
   - **错成什么样**（不调用 LLM，答错时自动做）：`evals/mutations.py` 在标准 SQL 的语法树上注入常见错误（漏了已支付过滤、按下单日期筛选、下单口径、退款不限状态、去重计数写成普通计数、订单头扇出、地区角色用错），执行后模型结果等于哪个变异就归为哪种错误，都不匹配时再看本题的 `trap_sql`；变异结果与标准答案相同（这份数据测不出）时跳过。仍不匹配时，`evals/sql_diff.py` 列出结构差异事实（已支付过滤、日期角色、表、分组、取值、求和字段、去重计数、窗口函数、当前时间函数），只作线索。变异结果按（题目, 轮次）缓存
   - **错在哪一环**（`--diagnose`，只对答错的单轮作答，答题全部结束后串行做，每次失败多 3 次以上 LLM 调用）：`evals/diagnose.py` 从生成节点开始重新生成三次——对照（原上下文、临时关掉全局 LLM 缓存）、理想上下文（标准 SQL 用到的表的全部字段 + 题目标注的指标）、不过滤（合并节点的全部候选）；`infer_stage`：对照答对为“不稳定”，否则理想上下文答错为“生成”，理想上下文答对时不过滤也对为“过滤”、仍错为“召回”。局限：每组只采样一次；理想上下文来自标准 SQL，本身带有答案的信息（如没有商品表就不会按商品拆分），对有歧义的题会偏向判成“过滤 / 召回”
   - 原来的 `stage`（召回遗漏 → 过滤误删 → SQL 不可执行 → 结果不符）保留，只作参考：它依赖 `expect` 标注，`expect` 标的是某一种写法需要的表，会误报
+- `evals/datasets/analytics.yaml`：11 道复杂分析题（帕累托累计占比、分组 Top N、环比、7 日移动平均、年内累计、类目占比、首购用户贡献、同期群逐月复购、连续 3 天支付、订单金额中位数、相邻两次支付间隔），都要用到窗口函数、CTE 或子查询；错误写法是分析师常犯的（窗口没分区、取数范围不够让 LAG / 移动平均缺数据、同期群混入老用户、只数天数不判断连续、用平均值代替中位数）。与 traps.yaml 分开，原有基线不受影响。这些错误目前没有对应的通用变异算子，归因时落在“本题陷阱”
 - `evals/datasets/multiturn.yaml`：22 段对话（省略、追加条件、换维度 / 下钻、引用上一轮结果、纠正口径、新话题、需要反问），48 轮；第 2 轮起标注 `gold_intent` / `gold_standalone`。`result_qa` 轮另有 `gold_answer_contains`（直接回答时回答里必须出现的内容，`check_dataset` 会确认它们出现在标准结果里），Agent 退回查库时仍按 `gold_sql` 判分；`clarify` 轮另有 `clarify_reply`（扮演用户回答反问），`gold_standalone` / `gold_sql` 是澄清之后的问题和答案
 - `evals/multiturn.py`（`--multiturn teacher|free`）：用会话图逐轮作答，`subgraphs=True` 捕获单轮图节点输出做归因，意图判断错误归为“意图错误”（意图按第一次判断计，衡量该不该反问）。会话停在反问处时用 `clarify_reply` 恢复（不该问却问了时用默认回答“按你的理解直接查询”）。`teacher` 每轮新开会话、用标准答案（含标准 SQL 执行结果的预览，以及上一轮完整结果 `last_result`）填充历史；`free` 用同一个 thread_id。汇总 `summarize_dialogs`：意图准确率、追问轮准确率、整段对话成功率，`accuracy` / `per_case`（`id#轮次`）与单轮同名，可复用基线比较
 - 单轮 runner 仍直接调用单轮图（不经过会话图），单轮基线不受多轮改造影响；单轮模式会跳过多轮题
@@ -266,7 +270,7 @@ extract_keywords ─┬─ recall_column    ─┐
 
 **其他**
 - JSON 容错只修全角标点；其他格式错误（缺括号、输出了解释文字）仍会触发降级：检索词扩展失败时召回只用原始关键词，过滤失败时上下文变长，两者都可能影响准确率，但不会中断流程。没有重试
-- 语义检查只看同一层 SELECT 里直接出现的物理表，派生表 / CTE 里的扇出不会被发现；它是提示而非硬约束，修正次数用完仍会执行
+- 语义检查只看同一层 SELECT 里直接出现的物理表（CTE 的名字不算物理表，不按外键检查它的关联条件），派生表 / CTE 内部的扇出不会被发现；它是提示而非硬约束，修正次数用完仍会执行
 - 已验证问答示例会显著影响评测分数：衡量模型本身的能力时用 `--no-examples` 做对照；示例与评测题的相似度检查是文本层面的，不能完全排除“写法模式”层面的提示
 - 关联路径补全只在候选表“不连通”时才加表；若召回已经带进了经由维度表的关联（如同时召回了 `dim_shop` 和 `dim_sku`），是否扇出取决于模型按 `ref` 写 JOIN 的质量
 - 生成数据的用户只有 3000 个，人均订单多，浏览转化率、复购率明显高于真实业务，只适合检验 SQL 写法，不代表真实水平

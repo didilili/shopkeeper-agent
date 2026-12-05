@@ -6,6 +6,7 @@ SQL 能通过只读校验。标准 SQL 与错误写法在数仓上的执行检�
 """
 
 from evals.dataset import (
+    ANALYTICS_DATASET,
     DEFAULT_DATASET,
     MULTITURN_DATASET,
     check_leakage,
@@ -19,6 +20,14 @@ def test_trap_dataset_is_well_formed():
     items = load_dataset(DEFAULT_DATASET)
     assert len(items) == 50
     assert check_structure(items, per_category=5) == []
+
+
+def test_analytics_dataset_is_well_formed():
+    items = load_dataset(ANALYTICS_DATASET)
+    assert len(items) == 11
+    assert all(len(item["turns"]) == 1 for item in items)
+    assert check_structure(items, per_category=None) == []
+    assert check_leakage(items, load_examples()) == []
 
 
 def test_multiturn_dataset_is_well_formed():

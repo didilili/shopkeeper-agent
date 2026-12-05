@@ -9,7 +9,13 @@ import pytest
 import yaml
 
 from app.core.sql_lint import current_time_functions, foreign_keys_from_refs, lint_sql
-from evals.dataset import DEFAULT_DATASET, ROOT, load_dataset
+from evals.dataset import (
+    ANALYTICS_DATASET,
+    DEFAULT_DATASET,
+    MULTITURN_DATASET,
+    ROOT,
+    load_dataset,
+)
 
 
 @pytest.fixture(scope="module")
@@ -26,8 +32,12 @@ def fks():
     return foreign_keys_from_refs(refs)
 
 
-def test_no_false_positive_on_gold_sql(fks):
-    for item in load_dataset(DEFAULT_DATASET):
+@pytest.mark.parametrize(
+    "dataset", [DEFAULT_DATASET, MULTITURN_DATASET, ANALYTICS_DATASET]
+)
+def test_no_false_positive_on_gold_sql(fks, dataset):
+    # 全部评测集的标准 SQL 都不能被语义检查误报（误报会让模型去“修正”正确的 SQL）
+    for item in load_dataset(dataset):
         for turn in item["turns"]:
             assert lint_sql(turn["gold_sql"], fks) == [], item["id"]
 
@@ -106,3 +116,16 @@ def test_current_time_is_reported(fks):
     """
     issues = lint_sql(sql, fks)
     assert len(issues) == 1 and "当前时间" in issues[0]
+
+
+def test_cte_is_not_a_physical_table(fks):
+    # 同期群写法：CTE 与事实表按 user_id 关联，CTE 不是物理表，不应按外键 ref 检查
+    sql = """
+    with first_pay as (
+      select user_id from fact_order where pay_time is not null
+      group by user_id having min(pay_date_id) between 20250101 and 20250131
+    )
+    select count(distinct o.user_id) from fact_order o
+    join first_pay f on o.user_id = f.user_id
+    """
+    assert lint_sql(sql, fks) == []

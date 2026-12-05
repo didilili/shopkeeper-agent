@@ -8,6 +8,17 @@ from langchain.chat_models import init_chat_model
 
 from app.conf.app_config import app_config
 
+# 只有显式配置了 thinking 才传这个参数：不传时请求和 LLM 缓存的键都与原来完全相同
+_extra = (
+    {}
+    if app_config.llm.thinking is None
+    else {
+        "extra_body": {
+            "thinking": {"type": "enabled" if app_config.llm.thinking else "disabled"}
+        }
+    }
+)
+
 # 统一从配置读取模型三件套，节点只复用 llm，不重复初始化模型连接
 llm = init_chat_model(
     model=app_config.llm.model_name,
@@ -17,6 +28,7 @@ llm = init_chat_model(
     api_key=app_config.llm.api_key,
     # 字段扩展、SQL 生成更看重稳定性，所以这里关闭随机发散
     temperature=0,
+    **_extra,
 )
 
 if __name__ == "__main__":

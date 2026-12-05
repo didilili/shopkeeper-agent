@@ -47,7 +47,13 @@ def foreign_keys_from_refs(refs: dict[str, str]) -> list[ForeignKey]:
 
 
 def _scope_tables(select: exp.Select) -> dict[str, str]:
-    """当前这一层 SELECT 的 FROM / JOIN 里直接出现的物理表：{别名或表名: 表名}"""
+    """当前这一层 SELECT 的 FROM / JOIN 里直接出现的物理表：{别名或表名: 表名}
+
+    WITH 定义的 CTE 在语法树里也是 Table 节点，但它不是物理表、没有外键关系，要排除，
+    否则“CTE 与事实表按 user_id 关联”会被误报成关联条件不符合 ref
+    """
+    root = select.root()
+    ctes = {cte.alias for cte in root.find_all(exp.CTE)} if root else set()
     sources = []
     # sqlglot 新版本把 FROM 存在 from_ 键下，旧版本是 from，两者都兼容
     from_clause = select.args.get("from_") or select.args.get("from")
@@ -56,7 +62,7 @@ def _scope_tables(select: exp.Select) -> dict[str, str]:
     sources += [join.this for join in select.args.get("joins") or []]
     tables = {}
     for source in sources:
-        if isinstance(source, exp.Table):
+        if isinstance(source, exp.Table) and source.name not in ctes:
             tables[source.alias_or_name] = source.name
     return tables
 

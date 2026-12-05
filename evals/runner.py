@@ -453,6 +453,7 @@ async def run(args) -> int:
         "examples": app_config.knowledge.enable_examples,
         "semantic_check": app_config.agent.semantic_check,
         "llm_model": app_config.llm.model_name,
+        "llm_thinking": app_config.llm.thinking,
         "diagnose": bool(args.diagnose),
     }
     if multiturn:

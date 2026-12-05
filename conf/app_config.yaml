@@ -52,9 +52,13 @@ es:
 
 llm:
   # 智谱开放平台（OpenAI 兼容接口）；换平台只改 model_name 和 base_url，key 放 .env 的 LLM_API_KEY
-  model_name: glm-5.3-flash
+  # 评测其他模型时可以用环境变量临时覆盖，如 LLM_MODEL=glm-4.5-air
+  model_name: ${oc.env:LLM_MODEL,glm-5.3-flash}
   api_key: ${oc.env:LLM_API_KEY}
   base_url: https://open.bigmodel.cn/api/paas/v4/
+  # 是否开启深度思考（智谱 GLM 的 thinking 参数）。不设置时不传这个参数，用平台默认
+  # （glm-5.3-flash、glm-4.5-air 默认都开启）；评测轻量模式时用环境变量 LLM_THINKING=false 关闭
+  thinking: ${oc.decode:${oc.env:LLM_THINKING,null}}
 
 knowledge:
   # 业务术语和已验证问答示例各自的 Qdrant 集合

@@ -92,6 +92,8 @@ class LLMConfig:
     model_name: str
     api_key: str
     base_url: str
+    # None 表示不传 thinking 参数（平台默认），True / False 显式开启或关闭深度思考
+    thinking: Optional[bool] = None
 
 
 @dataclass
