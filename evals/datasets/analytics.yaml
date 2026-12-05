@@ -1,0 +1,429 @@
+# 复杂分析评测集
+#
+# 窗口函数、累计、同期群这类真实分析里常见、但比口径陷阱题难得多的问题，每类 1 题，共 11 题。
+# 和 traps.yaml 分开放：原来的 50 题和基线保持不变，单独评测：
+#   uv run python -m evals.runner -d evals/datasets/analytics.yaml --paraphrases --llm-cache evals/.cache/glm-5.3-flash.sqlite
+#   uv run python -m evals.check_dataset -d evals/datasets/analytics.yaml --per-category 0
+# 字段说明同 traps.yaml。“今天”统一是 2025-12-31；口径与 meta_config.yaml 一致：
+# 销售额 = 已支付订单，按支付日期 pay_date_id 筛选；按类目 / 品牌拆分时用明细 pay_amount。
+#
+# 每道题的 trap_sql 是分析师常犯的写法错误（窗口没分区、取数范围不够让 LAG / 移动平均缺数据、
+# 同期群混入老用户、连续天数不判断连续……），check_dataset 已确认它们在这份数据上能区分出来。
+
+- id: pareto_01
+  category: pareto
+  tags: [窗口函数, 累计占比, 帕累托]
+  difficulty: hard
+  today: "2025-12-31"
+  turns:
+    - question: 2025 年每个一级类目里，至少需要多少个商品（SKU）才能让销售额累计达到该类目全年销售额的 80%？
+      paraphrases:
+        - 今年各一级类目分别有几个核心商品贡献了 80% 的销售额（按销售额从高到低累计）
+      gold_sql: |
+        with sku_sales as (
+          select c.category_l1, i.sku_id, sum(i.pay_amount) as sales
+          from fact_order_item i
+          join fact_order o on i.order_id = o.order_id
+          join dim_sku s on i.sku_id = s.sku_id
+          join dim_category c on s.category_id = c.category_id
+          where o.pay_time is not null
+            and o.pay_date_id between 20250101 and 20251231
+          group by c.category_l1, i.sku_id
+        ), acc as (
+          select category_l1, sales,
+                 sum(sales) over (partition by category_l1 order by sales desc, sku_id
+                                  rows unbounded preceding) as acc_sales,
+                 sum(sales) over (partition by category_l1) as cat_sales
+          from sku_sales
+        )
+        select category_l1 as 一级类目, sum(acc_sales - sales < 0.8 * cat_sales) as 核心商品数
+        from acc
+        group by category_l1
+      trap_sql: |
+        with sku_sales as (
+          select c.category_l1, i.sku_id, sum(i.pay_amount) as sales
+          from fact_order_item i
+          join fact_order o on i.order_id = o.order_id
+          join dim_sku s on i.sku_id = s.sku_id
+          join dim_category c on s.category_id = c.category_id
+          where o.pay_time is not null
+            and o.pay_date_id between 20250101 and 20251231
+          group by c.category_l1, i.sku_id
+        ), acc as (
+          select category_l1, sales,
+                 sum(sales) over (order by sales desc, sku_id rows unbounded preceding) as acc_sales,
+                 sum(sales) over () as total_sales
+          from sku_sales
+        )
+        select category_l1 as 一级类目, sum(acc_sales - sales < 0.8 * total_sales) as 核心商品数
+        from acc
+        group by category_l1
+      trap: 累计窗口没有按类目分区，用的是全站累计销售额，而不是各类目自己的累计
+      expect:
+        tables: [fact_order_item, fact_order, dim_sku, dim_category]
+        metrics: [支付金额]
+      order_matters: false
+
+- id: topn_group_01
+  category: topn_group
+  tags: [窗口函数, 分组排名]
+  difficulty: hard
+  today: "2025-12-31"
+  turns:
+    - question: 2025 年每个一级类目里销售额最高的 3 个品牌分别是哪些？列出类目、品牌和销售额
+      paraphrases:
+        - 今年各一级类目的品牌销售额前三名
+      gold_sql: |
+        select category_l1 as 一级类目, brand_name as 品牌, sales as 销售额
+        from (
+          select c.category_l1, s.brand_name, sum(i.pay_amount) as sales,
+                 row_number() over (partition by c.category_l1 order by sum(i.pay_amount) desc) as rn
+          from fact_order_item i
+          join fact_order o on i.order_id = o.order_id
+          join dim_sku s on i.sku_id = s.sku_id
+          join dim_category c on s.category_id = c.category_id
+          where o.pay_time is not null
+            and o.pay_date_id between 20250101 and 20251231
+          group by c.category_l1, s.brand_name
+        ) t
+        where rn <= 3
+      trap_sql: |
+        select c.category_l1 as 一级类目, s.brand_name as 品牌, sum(i.pay_amount) as 销售额
+        from fact_order_item i
+        join fact_order o on i.order_id = o.order_id
+        join dim_sku s on i.sku_id = s.sku_id
+        join dim_category c on s.category_id = c.category_id
+        where o.pay_time is not null
+          and o.pay_date_id between 20250101 and 20251231
+        group by c.category_l1, s.brand_name
+        order by 销售额 desc
+        limit 3
+      trap: 用全局 ORDER BY ... LIMIT 3 取了全站前三，而不是每个类目各取前三
+      expect:
+        tables: [fact_order_item, fact_order, dim_sku, dim_category]
+        metrics: [支付金额]
+      order_matters: false
+
+- id: mom_01
+  category: period_compare
+  tags: [窗口函数, 环比, LAG]
+  difficulty: hard
+  today: "2025-12-31"
+  turns:
+    - question: 2025 年每个月的销售额是多少，相比上个月的环比增长率分别是多少？
+      paraphrases:
+        - 今年各月销售额和月环比
+      gold_sql: |
+        select month_id as 月份, sales as 销售额,
+               sales / prev_sales - 1 as 环比增长率
+        from (
+          select floor(pay_date_id / 100) as month_id, sum(order_amount) as sales,
+                 lag(sum(order_amount)) over (order by floor(pay_date_id / 100)) as prev_sales
+          from fact_order
+          where pay_time is not null
+            and pay_date_id between 20241201 and 20251231
+          group by floor(pay_date_id / 100)
+        ) t
+        where month_id between 202501 and 202512
+      trap_sql: |
+        select month_id as 月份, sales as 销售额,
+               sales / lag(sales) over (order by month_id) - 1 as 环比增长率
+        from (
+          select floor(pay_date_id / 100) as month_id, sum(order_amount) as sales
+          from fact_order
+          where pay_time is not null
+            and pay_date_id between 20250101 and 20251231
+          group by floor(pay_date_id / 100)
+        ) t
+      trap: 只取了 2025 年的数据再算 LAG，1 月没有上个月（2024 年 12 月）可比，环比成了空值
+      expect:
+        tables: [fact_order]
+        metrics: [支付金额]
+      order_matters: false
+
+- id: moving_avg_01
+  category: moving_window
+  tags: [窗口函数, 移动平均]
+  difficulty: hard
+  today: "2025-12-31"
+  turns:
+    - question: 2025 年 12 月每天的销售额，以及截至当天的近 7 天日均销售额（含当天）
+      paraphrases:
+        - 12 月每日销售额和 7 日移动平均
+      gold_sql: |
+        select date_id as 日期, sales as 销售额, avg7 as 近7天日均销售额
+        from (
+          select pay_date_id as date_id, sum(order_amount) as sales,
+                 avg(sum(order_amount)) over (order by pay_date_id rows between 6 preceding and current row) as avg7
+          from fact_order
+          where pay_time is not null
+            and pay_date_id between 20251125 and 20251231
+          group by pay_date_id
+        ) t
+        where date_id between 20251201 and 20251231
+      trap_sql: |
+        select pay_date_id as 日期, sum(order_amount) as 销售额,
+               avg(sum(order_amount)) over (order by pay_date_id rows between 6 preceding and current row) as 近7天日均销售额
+        from fact_order
+        where pay_time is not null
+          and pay_date_id between 20251201 and 20251231
+        group by pay_date_id
+      trap: 只取了 12 月的数据，12 月前 6 天的移动平均缺了 11 月末的几天，不足 7 天
+      expect:
+        tables: [fact_order]
+        metrics: [支付金额]
+      order_matters: false
+
+- id: running_total_01
+  category: running_total
+  tags: [窗口函数, 累计]
+  difficulty: medium
+  today: "2025-12-31"
+  turns:
+    - question: 2025 年每个月的销售额，以及从年初累计到当月的销售额
+      paraphrases:
+        - 今年各月销售额和年内累计销售额
+      gold_sql: |
+        select month_id as 月份, sales as 销售额,
+               sum(sales) over (order by month_id rows unbounded preceding) as 累计销售额
+        from (
+          select floor(pay_date_id / 100) as month_id, sum(order_amount) as sales
+          from fact_order
+          where pay_time is not null
+            and pay_date_id between 20250101 and 20251231
+          group by floor(pay_date_id / 100)
+        ) t
+      trap_sql: |
+        select month_id as 月份, sales as 销售额, acc as 累计销售额
+        from (
+          select floor(pay_date_id / 100) as month_id, sum(order_amount) as sales,
+                 sum(sum(order_amount)) over (order by floor(pay_date_id / 100) rows unbounded preceding) as acc
+          from fact_order
+          where pay_time is not null
+          group by floor(pay_date_id / 100)
+        ) t
+        where month_id between 202501 and 202512
+      trap: 累计从 2024 年就开始算了，不是“从年初累计”
+      expect:
+        tables: [fact_order]
+        metrics: [支付金额]
+      order_matters: false
+
+- id: share_01
+  category: share
+  tags: [窗口函数, 占比]
+  difficulty: medium
+  today: "2025-12-31"
+  turns:
+    - question: 2025 年各一级类目的销售额占全部类目销售额的比例分别是多少？
+      paraphrases:
+        - 今年每个一级类目的销售额占比
+      gold_sql: |
+        select c.category_l1 as 一级类目,
+               sum(i.pay_amount) / sum(sum(i.pay_amount)) over () as 销售额占比
+        from fact_order_item i
+        join fact_order o on i.order_id = o.order_id
+        join dim_sku s on i.sku_id = s.sku_id
+        join dim_category c on s.category_id = c.category_id
+        where o.pay_time is not null
+          and o.pay_date_id between 20250101 and 20251231
+        group by c.category_l1
+      trap_sql: |
+        select c.category_l1 as 一级类目,
+               sum(i.pay_amount) / (
+                 select sum(order_amount) from fact_order
+                 where order_date_id between 20250101 and 20251231
+               ) as 销售额占比
+        from fact_order_item i
+        join fact_order o on i.order_id = o.order_id
+        join dim_sku s on i.sku_id = s.sku_id
+        join dim_category c on s.category_id = c.category_id
+        where o.pay_time is not null
+          and o.pay_date_id between 20250101 and 20251231
+        group by c.category_l1
+      trap: 分母用了全年下单金额（含未支付和已取消的订单），分子却只算已支付，各类目占比加起来远不到 100%
+      expect:
+        tables: [fact_order_item, fact_order, dim_sku, dim_category]
+        metrics: [支付金额]
+      order_matters: false
+
+- id: first_purchase_01
+  category: first_purchase
+  tags: [窗口函数, 首购]
+  difficulty: hard
+  today: "2025-12-31"
+  turns:
+    - question: 第一次支付发生在 2025 年的用户，在 2025 年一共贡献了多少销售额？
+      paraphrases:
+        - 今年首购用户在今年的全部支付金额
+      gold_sql: |
+        select sum(o.order_amount) as 销售额
+        from fact_order o
+        join (
+          select user_id from fact_order
+          where pay_time is not null
+          group by user_id
+          having min(pay_date_id) between 20250101 and 20251231
+        ) f on o.user_id = f.user_id
+        where o.pay_time is not null
+          and o.pay_date_id between 20250101 and 20251231
+      trap_sql: |
+        select sum(order_amount) as 销售额
+        from (
+          select order_amount, pay_date_id,
+                 row_number() over (partition by user_id order by pay_time, order_id) as rn
+          from fact_order
+          where pay_time is not null
+        ) t
+        where rn = 1 and pay_date_id between 20250101 and 20251231
+      trap: 只算了首单的金额，没有算这些用户在 2025 年的其他订单
+      expect:
+        tables: [fact_order]
+        metrics: [支付金额]
+      order_matters: false
+
+- id: cohort_01
+  category: cohort
+  tags: [窗口函数, 留存, 同期群]
+  difficulty: hard
+  today: "2025-12-31"
+  turns:
+    - question: 2025 年 1 月第一次支付的用户中，2 月到 6 月每个月分别有多大比例的人又支付了？
+      paraphrases:
+        - 2025 年 1 月首购用户在 2~6 月的逐月复购率
+      gold_sql: |
+        with first_pay as (
+          select user_id from fact_order
+          where pay_time is not null
+          group by user_id
+          having min(pay_date_id) between 20250101 and 20250131
+        )
+        select floor(o.pay_date_id / 100) as 月份,
+               count(distinct o.user_id) / (select count(*) from first_pay) as 复购比例
+        from fact_order o
+        join first_pay f on o.user_id = f.user_id
+        where o.pay_time is not null
+          and o.pay_date_id between 20250201 and 20250630
+        group by floor(o.pay_date_id / 100)
+      trap_sql: |
+        with jan_pay as (
+          select distinct user_id from fact_order
+          where pay_time is not null and pay_date_id between 20250101 and 20250131
+        )
+        select floor(o.pay_date_id / 100) as 月份,
+               count(distinct o.user_id) / (select count(*) from jan_pay) as 复购比例
+        from fact_order o
+        join jan_pay f on o.user_id = f.user_id
+        where o.pay_time is not null
+          and o.pay_date_id between 20250201 and 20250630
+        group by floor(o.pay_date_id / 100)
+      trap: 把 1 月所有支付过的用户都当成同期群，包含了 1 月之前就买过的老用户
+      expect:
+        tables: [fact_order]
+        metrics: [支付买家数]
+      order_matters: false
+
+- id: consecutive_01
+  category: consecutive
+  tags: [窗口函数, 连续行为]
+  difficulty: hard
+  today: "2025-12-31"
+  turns:
+    - question: 2025 年 11 月有多少用户至少连续 3 天每天都有支付？
+      paraphrases:
+        - 11 月连续 3 天及以上都下单付款的用户数
+      gold_sql: |
+        with days as (
+          select distinct o.user_id, d.full_date
+          from fact_order o
+          join dim_date d on o.pay_date_id = d.date_id
+          where o.pay_time is not null
+            and o.pay_date_id between 20251101 and 20251130
+        ), grp as (
+          select user_id,
+                 date_sub(full_date, interval row_number() over (partition by user_id order by full_date) day) as g
+          from days
+        )
+        select count(distinct user_id) as 用户数
+        from (
+          select user_id, g from grp group by user_id, g having count(*) >= 3
+        ) t
+      trap_sql: |
+        select count(*) as 用户数
+        from (
+          select user_id
+          from fact_order
+          where pay_time is not null
+            and pay_date_id between 20251101 and 20251130
+          group by user_id
+          having count(distinct pay_date_id) >= 3
+        ) t
+      trap: 只数了支付天数不少于 3 天的用户，没有判断这些天是否连续
+      expect:
+        tables: [fact_order, dim_date]
+        metrics: [支付买家数]
+      order_matters: false
+
+- id: median_01
+  category: median
+  tags: [窗口函数, 中位数]
+  difficulty: hard
+  today: "2025-12-31"
+  turns:
+    - question: 2025 年已支付订单的订单金额中位数是多少？
+      paraphrases:
+        - 今年支付订单金额的中位数
+      gold_sql: |
+        select avg(order_amount) as 订单金额中位数
+        from (
+          select order_amount,
+                 row_number() over (order by order_amount, order_id) as rn,
+                 count(*) over () as cnt
+          from fact_order
+          where pay_time is not null
+            and pay_date_id between 20250101 and 20251231
+        ) t
+        where rn in (floor((cnt + 1) / 2), floor((cnt + 2) / 2))
+      trap_sql: |
+        select avg(order_amount) as 订单金额中位数
+        from fact_order
+        where pay_time is not null
+          and pay_date_id between 20250101 and 20251231
+      trap: 用平均值代替了中位数（MySQL 没有 MEDIAN 函数）
+      expect:
+        tables: [fact_order]
+        metrics: [支付金额]
+      order_matters: false
+
+- id: interval_01
+  category: interval
+  tags: [窗口函数, LAG, 复购间隔]
+  difficulty: hard
+  today: "2025-12-31"
+  turns:
+    - question: 2025 年用户相邻两次支付平均间隔多少天？按所有“相邻两次支付”的间隔求平均
+      paraphrases:
+        - 今年复购用户两次付款之间平均隔几天
+      gold_sql: |
+        select avg(gap) as 平均间隔天数
+        from (
+          select datediff(pay_time, lag(pay_time) over (partition by user_id order by pay_time, order_id)) as gap
+          from fact_order
+          where pay_time is not null
+            and pay_date_id between 20250101 and 20251231
+        ) t
+        where gap is not null
+      trap_sql: |
+        select avg(gap) as 平均间隔天数
+        from (
+          select datediff(pay_time, lag(pay_time) over (order by user_id, pay_time, order_id)) as gap
+          from fact_order
+          where pay_time is not null
+            and pay_date_id between 20250101 and 20251231
+        ) t
+        where gap is not null
+      trap: LAG 没有按用户分区，把上一个用户的最后一单当成了这个用户的上一单
+      expect:
+        tables: [fact_order]
+        metrics: [复购率]
+      order_matters: false

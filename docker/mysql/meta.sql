@@ -1,6 +1,6 @@
 SET NAMES utf8mb4;
 CREATE DATABASE meta DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
-GRANT ALL PRIVILEGES ON meta.* TO 'didilili'@'%';
+GRANT ALL PRIVILEGES ON meta.* TO 'early'@'%';
 
 USE meta;
 
@@ -25,7 +25,8 @@ CREATE TABLE column_info
     examples    JSON COMMENT '数据示例',
     description TEXT COMMENT '列描述',
     alias       JSON COMMENT '列别名',
-    table_id    VARCHAR(64) COMMENT '所属表编号'
+    table_id    VARCHAR(64) COMMENT '所属表编号',
+    ref_column  VARCHAR(128) COMMENT '外键关联的目标字段，格式 表名.字段名'
 );
 
 DROP TABLE IF EXISTS metric_info;

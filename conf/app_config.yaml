@@ -10,16 +10,16 @@ logging:
     level: INFO
 
 db_meta:
-  host: localhost
+  host: 127.0.0.1
   port: 3306
-  user: didilili
+  user: early
   password: dili123
   database: meta
 
 db_dw:
-  host: localhost
+  host: 127.0.0.1
   port: 3306
-  user: didilili
+  user: early
   password: dili123
   database: dw
 
@@ -27,6 +27,12 @@ qdrant:
   host: localhost
   port: 6333
   embedding_size: 1024
+  column_collection: column_info_collection
+  metric_collection: metric_info_collection
+  # 余弦相似度阈值（0~1），低于该值的字段/指标不进入候选
+  score_threshold: 0.6
+  # 每个检索词最多返回的 point 数
+  limit: 20
 
 embedding:
   host: localhost
@@ -36,9 +42,62 @@ embedding:
 es:
   host: localhost
   port: 9200
-  index_name: data_agent
+  index_name: value_index
+  # BM25 原始得分阈值，未归一化，和 Qdrant 的余弦阈值不是同一量纲，需按实际数据单独标定
+  # 在教学数仓上实测：正确命中最低约 3.8（如“华为”命中“华为官方旗舰店”），完全匹配约 9~27；
+  # 共享词造成的噪声（如“金卡会员”命中“普通会员”）得分同样可达 8 分以上，只能交给后续过滤节点处理
+  min_score: 2.0
+  # 每个检索词最多返回的取值数
+  limit: 20
 
 llm:
-  model_name: Pro/zai-org/GLM-5.1
+  # 智谱开放平台（OpenAI 兼容接口）；换平台只改 model_name 和 base_url，key 放 .env 的 LLM_API_KEY
+  # 评测其他模型时可以用环境变量临时覆盖，如 LLM_MODEL=glm-4.5-air
+  model_name: ${oc.env:LLM_MODEL,glm-5.3-flash}
   api_key: ${oc.env:LLM_API_KEY}
-  base_url: https://api.siliconflow.cn/v1
+  base_url: https://open.bigmodel.cn/api/paas/v4/
+  # 是否开启深度思考（智谱 GLM 的 thinking 参数）。不设置时不传这个参数，用平台默认
+  # （glm-5.3-flash、glm-4.5-air 默认都开启）；评测轻量模式时用环境变量 LLM_THINKING=false 关闭
+  thinking: ${oc.decode:${oc.env:LLM_THINKING,null}}
+
+knowledge:
+  # 业务术语和已验证问答示例各自的 Qdrant 集合
+  term_collection: term_collection
+  example_collection: sql_example_collection
+  # 是否召回已验证问答示例作为 few-shot；评测时可以关掉做消融对比
+  enable_examples: true
+  # 最多召回几条示例，以及问题相似度阈值（余弦）
+  example_top_k: 3
+  example_score_threshold: 0.75
+
+agent:
+  # SQL 校验失败后最多修正几次，超过后结束本次查询并返回错误
+  max_correct_attempts: 2
+  # SQL 能执行后，是否再按外键 ref 关系做语义检查（扇出聚合、关联条件不符合 ref）；
+  # 发现问题会交给 correct_sql 修正，修正次数用完时只告警、不阻断
+  semantic_check: true
+  # 单次查询最多返回给前端的行数，超出部分截断
+  max_result_rows: 1000
+  # 单条查询在 MySQL 中的最长执行时间（毫秒），0 表示不限制
+  max_execution_ms: 30000
+  # 注入给模型的“今天”。教学数仓的数据覆盖 2024-01-01 ~ 2025-12-31，固定到最后一天
+  # 才能让“本月”“最近 7 天”“去年同期”等相对时间查出结果；设为 null 则使用真实当前日期
+  today: "2025-12-31"
+
+conversation:
+  # 多轮改写时带给模型的最近轮数，更早的轮次不进入提示词
+  history_turns: 3
+  # 每轮结果在会话记忆里保留的行数（另记列名、总行数），供追问引用“第一名”等结果
+  result_preview_rows: 5
+  # 针对上一轮结果的提问（哪个最高、占比多少），上一轮结果不超过这么多行时直接基于结果回答、不再查库
+  answer_max_rows: 200
+  # 信息不足以确定口径时是否反问用户（interrupt），每轮最多反问一次
+  enable_clarify: true
+  # 首轮是否也经过改写节点（多一次 LLM 调用）；开启后首轮问题也能触发反问澄清
+  contextualize_first_turn: false
+
+api:
+  # 允许跨域访问后端的前端地址；同域部署或走 Vite 代理时不需要
+  cors_origins:
+    - http://localhost:5173
+    - http://127.0.0.1:5173

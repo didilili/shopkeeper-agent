@@ -1,6 +1,8 @@
 /**
  * 前端应用主组件
  * 负责聊天会话状态、SSE 事件消费和整体页面布局
+ * 同一会话的请求都带上后端返回的 thread_id，追问由后端结合上文改写成独立问题
+ * 后端反问时（clarify 事件）记下待回答的消息，下一次发送作为 resume 回答它，会话从暂停处继续
  */
 import {
   Activity,
@@ -8,6 +10,7 @@ import {
   Eraser,
   History,
   Leaf,
+  MessagesSquare,
   MessageSquarePlus,
   Server,
 } from "lucide-react";
@@ -20,10 +23,10 @@ import { cn, summarizeResult } from "./lib/format";
 import type { AgentEvent, ChatMessage, StepState } from "./types/agent";
 
 const examples = [
-  "统计 2025 年第一季度各大区的 GMV，并按 GMV 从高到低排序",
-  "统计 2025 年 3 月各商品品类的销量和销售额",
-  "查询华东地区 2025 年第一季度销售额最高的前 5 个商品",
-  "按会员等级统计 2025 年第一季度的订单数和销售额",
+  "2025 年各大区的支付金额，按从高到低排序",
+  "2025 年 618 大促期间各一级类目的支付金额和件单价",
+  "2025 年每个月的退款率是多少",
+  "对比 2024 年和 2025 年双 11 当天的支付买家数和客单价",
 ];
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "Vite /api proxy";
@@ -33,11 +36,16 @@ function makeId() {
 }
 
 function upsertStep(steps: StepState[] = [], event: Extract<AgentEvent, { type: "progress" }>) {
+  const previous = steps.find((item) => item.step === event.step);
   const next = steps.filter((item) => item.step !== event.step);
   next.push({
     step: event.step,
     status: event.status,
     updatedAt: Date.now(),
+    // 同一步骤再次进入 running 说明它在循环中被重复执行（例如 SQL 校验-修正）
+    runs: (previous?.runs ?? 0) + (event.status === "running" ? 1 : 0),
+    // 新一轮执行开始时清掉上一轮的说明
+    detail: event.status === "running" ? undefined : event.detail ?? previous?.detail,
   });
   return next;
 }
@@ -46,6 +54,10 @@ export default function App() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [draft, setDraft] = useState("");
   const [activeController, setActiveController] = useState<AbortController | null>(null);
+  // 当前会话 id：首轮由后端生成并通过 session 事件返回，之后的追问都带上它
+  const [threadId, setThreadId] = useState<string | null>(null);
+  // 待回答的反问所在的消息 id；不为空时，下一次发送作为对反问的回答（resume）
+  const [pendingClarifyId, setPendingClarifyId] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   const isStreaming = Boolean(activeController);
@@ -63,9 +75,26 @@ export default function App() {
     });
   }, [messages]);
 
+  // 把反问标记为已处理（回答或跳过），选项按钮不再可点
+  const closeClarify = () => {
+    if (!pendingClarifyId) return;
+    const id = pendingClarifyId;
+    setMessages((current) =>
+      current.map((message) =>
+        message.id === id && message.clarify
+          ? { ...message, clarify: { ...message.clarify, answered: true } }
+          : message,
+      ),
+    );
+    setPendingClarifyId(null);
+  };
+
   const startQuery = async (rawQuery = draft) => {
     const query = rawQuery.trim();
     if (!query || isStreaming) return;
+    // 有待回答的反问时，这次发送就是对它的回答
+    const resume = pendingClarifyId ? query : undefined;
+    closeClarify();
 
     const userMessage: ChatMessage = {
       id: makeId(),
@@ -90,6 +119,11 @@ export default function App() {
     setMessages((current) => [...current, userMessage, assistantMessage]);
 
     const onEvent = (event: AgentEvent) => {
+      if (event.type === "session") {
+        setThreadId(event.thread_id);
+        return;
+      }
+
       setMessages((current) =>
         current.map((message) => {
           if (message.id !== assistantId) return message;
@@ -102,27 +136,62 @@ export default function App() {
             };
           }
 
+          if (event.type === "rewrite") {
+            // 改写结果与原话相同（首轮或新话题）时不展示，避免重复
+            const changed = event.standalone_question.trim() !== query;
+            return {
+              ...message,
+              rewrite: changed
+                ? { standaloneQuestion: event.standalone_question, intent: event.intent }
+                : undefined,
+            };
+          }
+
+          if (event.type === "clarify") {
+            setPendingClarifyId(assistantId);
+            return {
+              ...message,
+              status: "done",
+              content: event.question,
+              clarify: { question: event.question, options: event.options ?? [] },
+            };
+          }
+
+          if (event.type === "answer") {
+            return { ...message, status: "done", content: event.text };
+          }
+
           if (event.type === "result") {
             return {
               ...message,
               status: "done",
               content: summarizeResult(event.data),
               result: event.data,
+              resultMeta: {
+                sql: event.sql,
+                truncated: event.truncated,
+                maxRows: event.max_rows,
+              },
             };
           }
 
-          return {
-            ...message,
-            status: "error",
-            content: "这次查询没有成功。",
-            error: event.message,
-          };
+          if (event.type === "error") {
+            return {
+              ...message,
+              status: "error",
+              content: "这次查询没有成功。",
+              error: event.message,
+            };
+          }
+
+          // 未知事件类型（后端新增而前端尚未支持）直接忽略，不当作错误
+          return message;
         }),
       );
     };
 
     try {
-      await streamQuery(query, { signal: controller.signal, onEvent });
+      await streamQuery(query, { threadId, resume, signal: controller.signal, onEvent });
       setMessages((current) =>
         current.map((message) =>
           message.id === assistantId && message.status === "streaming"
@@ -157,6 +226,15 @@ export default function App() {
     if (isStreaming) return;
     setMessages([]);
     setDraft("");
+    // 开始新会话：下一次提问不带 thread_id，后端会新建会话，不再承接之前的上文
+    setThreadId(null);
+    setPendingClarifyId(null);
+  };
+
+  // 改写有误时，把改写后的问题放回输入框，用户修改后作为完整问题重新提问
+  const correctRewrite = (standaloneQuestion: string) => {
+    if (isStreaming) return;
+    setDraft(standaloneQuestion);
   };
 
   return (
@@ -219,6 +297,15 @@ export default function App() {
                 </span>
                 <span className="truncate font-mono">{API_BASE_URL}</span>
               </div>
+              <div className="flex items-center justify-between gap-3">
+                <span className="inline-flex items-center gap-2">
+                  <MessagesSquare className="h-3.5 w-3.5" aria-hidden="true" />
+                  会话
+                </span>
+                <span className="truncate font-mono" title={threadId ?? undefined}>
+                  {threadId ? threadId.slice(0, 8) : "未开始"}
+                </span>
+              </div>
               <div className="flex items-center justify-between">
                 <span className="inline-flex items-center gap-2">
                   <Activity className="h-3.5 w-3.5" aria-hidden="true" />
@@ -261,7 +348,17 @@ export default function App() {
             ) : (
               <div className="mx-auto flex max-w-6xl flex-col gap-6 px-4 py-6 lg:px-8">
                 {messages.map((message) => (
-                  <MessageBubble key={message.id} message={message} />
+                  <MessageBubble
+                    key={message.id}
+                    message={message}
+                    onCorrectRewrite={isStreaming ? undefined : correctRewrite}
+                    onPickOption={
+                      message.id === pendingClarifyId && !isStreaming ? startQuery : undefined
+                    }
+                    onSkipClarify={
+                      message.id === pendingClarifyId && !isStreaming ? closeClarify : undefined
+                    }
+                  />
                 ))}
               </div>
             )}
@@ -280,6 +377,9 @@ export default function App() {
             onChange={setDraft}
             onSubmit={() => startQuery()}
             onStop={stopQuery}
+            placeholder={
+              pendingClarifyId ? "回答上面的问题，或点“跳过”后直接提新问题..." : undefined
+            }
           />
         </main>
       </div>

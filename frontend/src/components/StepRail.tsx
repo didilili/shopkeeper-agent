@@ -1,6 +1,7 @@
 /**
  * 智能体执行流程图组件
- * 按 LangGraph 节点拓扑展示各步骤状态
+ * 按 LangGraph 节点拓扑展示各步骤状态：最上方一行是会话图（理解问题，左边反问澄清、右边基于结果回答），
+ * 下面是单轮问数流水线
  */
 import { Check, Circle, LoaderCircle, X } from "lucide-react";
 import { cn } from "../lib/format";
@@ -16,41 +17,65 @@ type FlowNode = {
 };
 
 const nodes: FlowNode[] = [
-  { step: "抽取关键词", x: 410, y: 20 },
-  { step: "召回字段信息", x: 150, y: 112 },
-  { step: "召回指标信息", x: 410, y: 112 },
-  { step: "召回字段取值", x: 670, y: 112 },
-  { step: "合并召回信息", x: 410, y: 214 },
-  { step: "过滤指标信息", x: 290, y: 318 },
-  { step: "过滤表信息", x: 530, y: 318 },
-  { step: "添加额外上下文", x: 410, y: 422, w: 176 },
-  { step: "生成SQL", x: 410, y: 526 },
-  { step: "校验SQL", x: 410, y: 630 },
-  { step: "校正SQL", x: 670, y: 630 },
-  { step: "执行SQL", x: 410, y: 724 },
+  // 多轮会话入口：把追问改写成独立问题，后面是单轮问数流水线
+  { step: "理解问题", x: 410, y: 20 },
+  // 信息不足时先反问用户，回答后回到“理解问题”
+  { step: "反问澄清", x: 160, y: 20 },
+  // 针对上一轮结果的提问直接回答，答不了再查库
+  { step: "基于结果回答", x: 660, y: 20, w: 170 },
+  { step: "抽取关键词", x: 410, y: 112 },
+  { step: "召回字段信息", x: 105, y: 204, w: 150 },
+  { step: "召回指标信息", x: 315, y: 204, w: 150 },
+  { step: "召回字段取值", x: 525, y: 204, w: 150 },
+  { step: "召回业务知识", x: 735, y: 204, w: 150 },
+  { step: "合并召回信息", x: 410, y: 306 },
+  { step: "过滤指标信息", x: 290, y: 410 },
+  { step: "过滤表信息", x: 530, y: 410 },
+  { step: "添加额外上下文", x: 410, y: 514, w: 176 },
+  { step: "生成SQL", x: 410, y: 618 },
+  { step: "校验SQL", x: 410, y: 722 },
+  { step: "校正SQL", x: 670, y: 722 },
+  { step: "执行SQL", x: 410, y: 816 },
 ];
 
 const connectors = [
-  "M410 60 L410 84 L150 84 L150 106",
+  // 理解问题之后进入单轮流水线
   "M410 60 L410 106",
-  "M410 60 L410 84 L670 84 L670 106",
-  "M150 152 L150 178 L410 178 L410 208",
-  "M410 152 L410 208",
-  "M670 152 L670 178 L410 178 L410 208",
-  "M410 254 L410 282 L290 282 L290 312",
-  "M410 254 L410 282 L530 282 L530 312",
-  "M290 358 L290 386 L410 386 L410 416",
-  "M530 358 L530 386 L410 386 L410 416",
-  "M410 462 L410 520",
-  "M410 566 L410 624",
-  "M410 670 L410 718",
-  "M488 650 L586 650",
-  "M670 670 L670 696 L410 696 L410 718",
+  // 需要反问：去“反问澄清”，用户回答后回到“理解问题”
+  "M332 33 L244 33",
+  "M238 48 L326 48",
+  // 结果追问：去“基于结果回答”；答不了再进入单轮流水线查库
+  "M488 40 L569 40",
+  "M660 60 L660 84 L440 84 L440 106",
+  // 关键词抽取后并行进入四路召回
+  "M410 152 L410 176 L105 176 L105 198",
+  "M410 152 L410 176 L315 176 L315 198",
+  "M410 152 L410 176 L525 176 L525 198",
+  "M410 152 L410 176 L735 176 L735 198",
+  // 四路召回汇合到合并节点
+  "M105 244 L105 270 L410 270 L410 300",
+  "M315 244 L315 270 L410 270 L410 300",
+  "M525 244 L525 270 L410 270 L410 300",
+  "M735 244 L735 270 L410 270 L410 300",
+  "M410 346 L410 374 L290 374 L290 404",
+  "M410 346 L410 374 L530 374 L530 404",
+  "M290 450 L290 478 L410 478 L410 508",
+  "M530 450 L530 478 L410 478 L410 508",
+  "M410 554 L410 612",
+  "M410 658 L410 716",
+  "M410 762 L410 810",
+  "M488 742 L586 742",
+  // 校正后的 SQL 回到校验节点重新检查
+  "M670 762 L670 788 L470 788 L470 768",
 ];
 
 const branchLabels = [
-  { text: "有误", x: 530, y: 642 },
-  { text: "无误", x: 366, y: 704 },
+  { text: "需反问", x: 262, y: 26 },
+  { text: "结果追问", x: 500, y: 32 },
+  { text: "答不了则查库", x: 540, y: 78 },
+  { text: "有误", x: 530, y: 734 },
+  { text: "重新校验", x: 540, y: 806 },
+  { text: "无误", x: 366, y: 796 },
 ];
 
 function getStatusMap(steps: StepState[]) {
@@ -58,10 +83,6 @@ function getStatusMap(steps: StepState[]) {
     map[item.step] = item;
     return map;
   }, {});
-}
-
-function statusFor(step: string, map: Record<string, StepState>): FlowStatus {
-  return map[step]?.status ?? "pending";
 }
 
 function NodeIcon({ status }: { status: FlowStatus }) {
@@ -80,13 +101,16 @@ function NodeIcon({ status }: { status: FlowStatus }) {
   return <Circle className="h-3.5 w-3.5" aria-hidden="true" />;
 }
 
-function FlowNodeCard({ node, status }: { node: FlowNode; status: FlowStatus }) {
+function FlowNodeCard({ node, state }: { node: FlowNode; state?: StepState }) {
   const width = node.w ?? 156;
+  const status: FlowStatus = state?.status ?? "pending";
+  const runs = state?.runs ?? 0;
 
   return (
     <div
       className="absolute -translate-x-1/2"
       style={{ left: node.x, top: node.y, width }}
+      title={state?.detail}
     >
       <div
         className={cn(
@@ -109,6 +133,11 @@ function FlowNodeCard({ node, status }: { node: FlowNode; status: FlowStatus }) 
           <NodeIcon status={status} />
         </span>
         <span className="min-w-0 flex-1 truncate">{node.step}</span>
+        {runs > 1 && (
+          <span className="shrink-0 text-xs font-medium text-ink/50" title={`执行了 ${runs} 次`}>
+            ×{runs}
+          </span>
+        )}
       </div>
     </div>
   );
@@ -127,10 +156,10 @@ export function StepRail({ steps = [] }: { steps?: StepState[] }) {
       </div>
 
       <div className="overflow-x-auto">
-        <div className="relative mx-auto h-[780px] w-[820px]">
+        <div className="relative mx-auto h-[872px] w-[820px]">
           <svg
             className="pointer-events-none absolute inset-0 h-full w-full"
-            viewBox="0 0 820 780"
+            viewBox="0 0 820 872"
             fill="none"
             aria-hidden="true"
           >
@@ -170,11 +199,7 @@ export function StepRail({ steps = [] }: { steps?: StepState[] }) {
           </svg>
 
           {nodes.map((node) => (
-            <FlowNodeCard
-              key={node.step}
-              node={node}
-              status={statusFor(node.step, statusMap)}
-            />
+            <FlowNodeCard key={node.step} node={node} state={statusMap[node.step]} />
           ))}
         </div>
       </div>

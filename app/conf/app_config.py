@@ -8,6 +8,7 @@
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 from dotenv import load_dotenv
 from omegaconf import OmegaConf
@@ -58,6 +59,10 @@ class QdrantConfig:
     host: str
     port: int
     embedding_size: int
+    column_collection: str
+    metric_collection: str
+    score_threshold: float
+    limit: int
 
 
 @dataclass
@@ -76,6 +81,8 @@ class ESConfig:
     host: str
     port: int
     index_name: str
+    min_score: float
+    limit: int
 
 
 @dataclass
@@ -85,6 +92,49 @@ class LLMConfig:
     model_name: str
     api_key: str
     base_url: str
+    # None 表示不传 thinking 参数（平台默认），True / False 显式开启或关闭深度思考
+    thinking: Optional[bool] = None
+
+
+@dataclass
+class KnowledgeConfig:
+    """业务术语与已验证问答示例配置"""
+
+    term_collection: str
+    example_collection: str
+    enable_examples: bool
+    example_top_k: int
+    example_score_threshold: float
+
+
+@dataclass
+class AgentConfig:
+    """问数智能体运行参数"""
+
+    max_correct_attempts: int
+    semantic_check: bool
+    max_result_rows: int
+    max_execution_ms: int
+    # 形如 2025-12-31；为 None 时使用真实当前日期
+    today: Optional[str] = None
+
+
+@dataclass
+class ConversationConfig:
+    """多轮问数配置"""
+
+    history_turns: int
+    result_preview_rows: int
+    answer_max_rows: int
+    enable_clarify: bool
+    contextualize_first_turn: bool
+
+
+@dataclass
+class ApiConfig:
+    """HTTP 接口配置"""
+
+    cors_origins: list[str]
 
 
 @dataclass
@@ -98,6 +148,10 @@ class AppConfig:
     embedding: EmbeddingConfig
     es: ESConfig
     llm: LLMConfig
+    knowledge: KnowledgeConfig
+    agent: AgentConfig
+    conversation: ConversationConfig
+    api: ApiConfig
 
 
 # 从当前文件位置回到项目根目录，再定位到 conf/app_config.yaml
